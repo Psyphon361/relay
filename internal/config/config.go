@@ -21,6 +21,14 @@ type Config struct {
 	UploadRootID string       `json:"uploadRootId"`
 	CacheDir     string       `json:"cacheDir"`
 	Roots        []RootConfig `json:"roots"`
+	Peers        []PeerConfig `json:"peers"`
+}
+
+type PeerConfig struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	BaseURL string `json:"baseUrl"`
+	Token   string `json:"token"`
 }
 
 type RootConfig struct {
@@ -217,6 +225,29 @@ func validateRoots(roots []RootConfig) error {
 	return nil
 }
 
+// ValidateStorage checks that private storage is outside all shared roots.
+// Empty paths select the platform defaults without modifying cfg.
+func ValidateStorage(configPath string, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil configuration")
+	}
+	copy := *cfg
+	var err error
+	if configPath == "" {
+		configPath, err = DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+	if copy.CacheDir == "" {
+		copy.CacheDir, err = DefaultCacheDir()
+		if err != nil {
+			return err
+		}
+	}
+	return validateStorage(configPath, &copy)
+}
+
 func validateStorage(path string, cfg *Config) error {
 	if len(cfg.Roots) == 0 {
 		return nil
@@ -308,55 +339,134 @@ func canonicalPath(path string) (string, error) {
 type RootManager struct {
 	mu      sync.RWMutex
 	configs []RootConfig
-	roots   map[string]*os.Root
+	roots   map[string]*rootEntry
+	closed  bool
+}
+
+type rootEntry struct {
+	root    *os.Root
+	config  RootConfig
+	refs    int
+	retired bool
+}
+
+// RootLease holds a root open until Release is called.
+type RootLease struct {
+	Root    *os.Root
+	Config  RootConfig
+	release func()
+}
+
+// Release relinquishes the lease. Repeated or concurrent calls are safe.
+func (l *RootLease) Release() {
+	if l != nil && l.release != nil {
+		l.release()
+	}
 }
 
 func NewRootManager(cfg *Config) (*RootManager, error) {
-	if cfg == nil {
-		return nil, errors.New("nil configuration")
-	}
-	if err := validateRoots(cfg.Roots); err != nil {
+	manager := &RootManager{}
+	if err := manager.Reload(cfg); err != nil {
 		return nil, err
-	}
-	manager := &RootManager{
-		configs: append([]RootConfig(nil), cfg.Roots...),
-		roots:   make(map[string]*os.Root, len(cfg.Roots)),
-	}
-	for _, root := range manager.configs {
-		opened, err := os.OpenRoot(root.Path)
-		if err != nil {
-			manager.Close()
-			return nil, fmt.Errorf("open root %q: %w", root.ID, err)
-		}
-		manager.roots[root.ID] = opened
 	}
 	return manager, nil
 }
 
+// Reload replaces the shared roots after every new or changed root has opened.
+func (m *RootManager) Reload(cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil configuration")
+	}
+	if err := validateRoots(cfg.Roots); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return os.ErrClosed
+	}
+	configs := append([]RootConfig(nil), cfg.Roots...)
+	roots := make(map[string]*rootEntry, len(configs))
+	var created []*rootEntry
+	for _, root := range configs {
+		if current := m.roots[root.ID]; current != nil && current.config == root {
+			roots[root.ID] = current
+			continue
+		}
+		opened, err := os.OpenRoot(root.Path)
+		if err != nil {
+			for _, entry := range created {
+				entry.root.Close()
+			}
+			return fmt.Errorf("open root %q: %w", root.ID, err)
+		}
+		entry := &rootEntry{root: opened, config: root}
+		roots[root.ID] = entry
+		created = append(created, entry)
+	}
+	for id, entry := range m.roots {
+		if roots[id] != entry {
+			entry.retire()
+		}
+	}
+	m.configs = configs
+	m.roots = roots
+	return nil
+}
+
 func (m *RootManager) Roots() []RootConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return append([]RootConfig(nil), m.configs...)
 }
 
+// OpenRoot returns a borrowed handle. Use AcquireRoot when a handle must remain
+// valid across Reload or Close.
 func (m *RootManager) OpenRoot(rootID string) (*os.Root, RootConfig, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	root, ok := m.roots[rootID]
-	if ok {
-		for _, cfg := range m.configs {
-			if cfg.ID == rootID {
-				return root, cfg, nil
-			}
-		}
+	if entry := m.roots[rootID]; entry != nil {
+		return entry.root, entry.config, nil
 	}
 	return nil, RootConfig{}, fmt.Errorf("root %q: %w", rootID, os.ErrNotExist)
+}
+
+// AcquireRoot holds the current handle and configuration for rootID.
+func (m *RootManager) AcquireRoot(rootID string) (*RootLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry := m.roots[rootID]
+	if entry == nil {
+		return nil, fmt.Errorf("root %q: %w", rootID, os.ErrNotExist)
+	}
+	entry.refs++
+	release := sync.OnceFunc(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		entry.refs--
+		if entry.retired && entry.refs == 0 {
+			entry.root.Close()
+		}
+	})
+	return &RootLease{Root: entry.root, Config: entry.config, release: release}, nil
+}
+
+// retire is called under the manager mutex. Active leases defer closing.
+func (entry *rootEntry) retire() error {
+	entry.retired = true
+	if entry.refs == 0 {
+		return entry.root.Close()
+	}
+	return nil
 }
 
 func (m *RootManager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closed = true
 	var errs []error
-	for id, root := range m.roots {
-		errs = append(errs, root.Close())
+	for id, entry := range m.roots {
+		errs = append(errs, entry.retire())
 		delete(m.roots, id)
 	}
 	return errors.Join(errs...)

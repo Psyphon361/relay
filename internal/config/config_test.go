@@ -1,12 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -31,6 +33,8 @@ func TestConfigPersistence(t *testing.T) {
 	cfg.Roots = []RootConfig{{Name: "My Photos", Path: root}, {Name: "My Photos", Path: t.TempDir()}}
 	cfg.PIN = "123456"
 	cfg.NodeName = "Test node"
+	cfg.Peers = []PeerConfig{{ID: "peer-1", Name: "Other node", BaseURL: "http://peer:8080", Token: "token"}}
+	nodeID := cfg.NodeID
 	if err := Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +51,13 @@ func TestConfigPersistence(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg, reloaded) {
 		t.Fatalf("saved and reloaded config differ: %+v vs %+v", cfg, reloaded)
+	}
+	if reloaded.NodeID != nodeID {
+		t.Fatalf("node ID changed: %q", reloaded.NodeID)
+	}
+	data, err := json.Marshal(reloaded.Peers[0])
+	if err != nil || string(data) != `{"id":"peer-1","name":"Other node","baseUrl":"http://peer:8080","token":"token"}` {
+		t.Fatalf("peer JSON = %s, %v", data, err)
 	}
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(path)
@@ -117,6 +128,49 @@ func TestPrivateStorageOutsideRoots(t *testing.T) {
 	}
 	if err := Save(path, cfg); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateStorage(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(t.TempDir(), "relay.json")
+	cfg := &Config{Roots: []RootConfig{{Path: root}}, CacheDir: filepath.Join(root, "cache")}
+	if err := ValidateStorage(path, cfg); err == nil {
+		t.Fatal("cache inside shared root was accepted")
+	}
+	cfg.CacheDir = t.TempDir()
+	if err := ValidateStorage(filepath.Join(root, "relay.json"), cfg); err == nil {
+		t.Fatal("config inside shared root was accepted")
+	}
+	if err := ValidateStorage(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateStorage(path, nil); err == nil {
+		t.Fatal("nil config was accepted")
+	}
+	defaultPath, err := DefaultConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultCache, err := DefaultCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Roots[0].Path = filepath.Dir(defaultPath)
+	if err := ValidateStorage("", cfg); err == nil {
+		t.Fatal("default config inside shared root was accepted")
+	}
+	cfg.Roots[0].Path = filepath.Dir(defaultCache)
+	cfg.CacheDir = ""
+	if err := ValidateStorage(path, cfg); err == nil {
+		t.Fatal("default cache inside shared root was accepted")
+	}
+	cfg.Roots[0].Path = root
+	if err := ValidateStorage("", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CacheDir != "" || cfg.Roots[0].ID != "" {
+		t.Fatalf("validation modified config: %+v", cfg)
 	}
 }
 
@@ -213,6 +267,157 @@ func TestRootManager(t *testing.T) {
 	if _, err := opened.Stat("."); err == nil {
 		t.Fatal("root remains open after manager.Close")
 	}
+}
+
+func TestRootManagerReload(t *testing.T) {
+	first := RootConfig{ID: "shared", Name: "First", Path: t.TempDir()}
+	second := RootConfig{ID: "shared", Name: "Second", Path: t.TempDir()}
+	removed := RootConfig{ID: "removed", Path: t.TempDir()}
+	stable := RootConfig{ID: "stable", Path: t.TempDir()}
+	manager, err := NewRootManager(&Config{Roots: []RootConfig{first, removed, stable}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.Close() })
+	lease, err := manager.AcquireRoot(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	otherLease, err := manager.AcquireRoot(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherLease.Release()
+	removedRoot, _, err := manager.OpenRoot(removed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stableRoot, _, err := manager.OpenRoot(stable.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Reload(&Config{Roots: []RootConfig{second, stable}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := manager.Roots(); !reflect.DeepEqual(got, []RootConfig{second, stable}) {
+		t.Fatalf("reloaded roots = %+v", got)
+	}
+	if _, err := manager.AcquireRoot(removed.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("acquire removed root: %v", err)
+	}
+	if _, err := removedRoot.Stat("."); err == nil {
+		t.Fatal("unleased removed root remained open")
+	}
+	if current, _, err := manager.OpenRoot(stable.ID); err != nil || current != stableRoot {
+		t.Fatalf("unchanged root was replaced: %v", err)
+	}
+	current, err := manager.AcquireRoot(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Release()
+	if current.Config != second || current.Root == lease.Root || lease.Config != first {
+		t.Fatal("changed root was not replaced with a new handle and config")
+	}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(lease.Release)
+	}
+	wg.Wait()
+	if _, err := otherLease.Root.Stat("."); err != nil {
+		t.Fatalf("root closed before last lease was released: %v", err)
+	}
+	otherLease.Release()
+	if _, err := otherLease.Root.Stat("."); err == nil {
+		t.Fatal("retired root remained open after final release")
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := current.Root.Stat("."); err != nil {
+		t.Fatalf("active lease closed by Close: %v", err)
+	}
+	if _, err := manager.AcquireRoot(second.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("acquire after Close: %v", err)
+	}
+	if err := manager.Reload(&Config{Roots: []RootConfig{second}}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("reload after Close: %v", err)
+	}
+	current.Release()
+	if _, err := current.Root.Stat("."); err == nil {
+		t.Fatal("root remained open after Close and Release")
+	}
+}
+
+func TestRootManagerReloadRollback(t *testing.T) {
+	first := RootConfig{ID: "shared", Path: t.TempDir()}
+	manager, err := NewRootManager(&Config{Roots: []RootConfig{first}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.Close() })
+	root, _, err := manager.OpenRoot(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := RootConfig{ID: first.ID, Path: t.TempDir()}
+	missing := RootConfig{ID: "missing", Path: filepath.Join(t.TempDir(), "missing")}
+	for _, cfg := range []*Config{nil, {Roots: []RootConfig{second, second}}, {Roots: []RootConfig{second, missing}}} {
+		if err := manager.Reload(cfg); err == nil {
+			t.Fatalf("invalid reload succeeded: %+v", cfg)
+		}
+		current, currentCfg, err := manager.OpenRoot(first.ID)
+		if err != nil || current != root || currentCfg != first || !reflect.DeepEqual(manager.Roots(), []RootConfig{first}) {
+			t.Fatalf("failed reload changed manager state: %+v, %v", currentCfg, err)
+		}
+		if _, err := root.Stat("."); err != nil {
+			t.Fatalf("failed reload closed old root: %v", err)
+		}
+	}
+}
+
+func TestRootManagerConcurrentReloadAndAcquire(t *testing.T) {
+	first := RootConfig{ID: "shared", Path: t.TempDir()}
+	second := RootConfig{ID: "shared", Path: t.TempDir()}
+	manager, err := NewRootManager(&Config{Roots: []RootConfig{first}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.Close() })
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			for range 100 {
+				lease, err := manager.AcquireRoot(first.ID)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := lease.Root.Stat("."); err != nil {
+					t.Error(err)
+				}
+				if lease.Config != first && lease.Config != second {
+					t.Errorf("unexpected lease config: %+v", lease.Config)
+				}
+				if roots := manager.Roots(); len(roots) != 1 || (roots[0] != first && roots[0] != second) {
+					t.Errorf("unexpected snapshot: %+v", roots)
+				}
+				lease.Release()
+			}
+		})
+	}
+	for i := range 100 {
+		root := first
+		if i%2 == 0 {
+			root = second
+		}
+		if err := manager.Reload(&Config{Roots: []RootConfig{root}}); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	wg.Wait()
 }
 
 func TestSanitizeRelPath(t *testing.T) {
