@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUp, ChevronRight, Folder, FolderPlus, Loader2, RefreshCw, X } from 'lucide-react';
-import { addAdminRoot, fetchAdminConfig, fetchAdminPeers, fetchHostFS, generatePairCode, pairPeer, removeAdminRoot, unpairPeer, updateAdminSettings } from '../lib/api.ts';
+import { addAdminRoot, fetchAdminConfig, fetchAdminPeers, fetchHostFS, generatePairCode, pairPeer, removeAdminRoot, shutdownServer, unpairPeer, updateAdminSettings } from '../lib/api.ts';
 import type { AdminConfig, AdminPeersResponse, HostFSListing, PairCodeResponse } from '../types.ts';
 
 type SettingsTab = 'folders' | 'general' | 'devices';
@@ -14,6 +14,7 @@ interface SettingsModalProps {
 const panel = 'space-y-3 rounded-2xl border border-white/[0.08] bg-white/[0.025] p-4';
 const field = 'min-w-0 w-full rounded-xl border border-white/[0.1] bg-black/30 px-3 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-sky-400/50 focus:outline-none disabled:opacity-50';
 const button = 'inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.06] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.12] disabled:opacity-40 disabled:cursor-not-allowed';
+const dangerButton = 'inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-rose-400/20 bg-rose-400/[0.06] px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-400/10 disabled:opacity-40 disabled:cursor-not-allowed';
 const primary = 'inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-white px-3 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-40 disabled:cursor-not-allowed';
 const title = 'text-sm font-semibold text-zinc-100';
 
@@ -43,6 +44,9 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
   const [readOnly, setReadOnly] = useState(false);
   const [pin, setPin] = useState('');
   const [clearPin, setClearPin] = useState(false);
+  const [confirmShutdown, setConfirmShutdown] = useState(false);
+  const [shutdownError, setShutdownError] = useState('');
+  const [serverStopped, setServerStopped] = useState(false);
   const [peers, setPeers] = useState<AdminPeersResponse | null>(null);
   const [peersLoading, setPeersLoading] = useState(false);
   const [peersError, setPeersError] = useState('');
@@ -179,6 +183,23 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
     setPin('');
     setClearPin(false);
   }, 'Settings saved.');
+  const stopServer = async () => {
+    if (mutationLock.current || serverStopped) return;
+    mutationLock.current = true;
+    setBusy(true);
+    setNotice('');
+    setMutationError('');
+    setShutdownError('');
+    try {
+      await shutdownServer();
+      setServerStopped(true);
+    } catch (error) {
+      setShutdownError(errorMessage(error));
+    } finally {
+      mutationLock.current = false;
+      setBusy(false);
+    }
+  };
   const pair = () => void mutate(async () => {
     setPeers(await pairPeer(peerUrl.trim(), enteredCode));
     setPeerUrl('');
@@ -205,7 +226,7 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
         </header>
         <nav aria-label="Settings sections" className="mx-4 mt-4 flex gap-1 rounded-xl border border-white/[0.06] bg-black/30 p-1 sm:mx-5">
           {(['folders', 'general', 'devices'] as const).map(id => (
-            <button key={id} type="button" aria-pressed={tab === id} disabled={busy} onClick={() => { setTab(id); setNotice(''); setMutationError(''); }} className={`flex-1 rounded-lg px-2 py-2 text-xs font-medium capitalize transition-colors ${tab === id ? 'bg-white/[0.12] text-white shadow-sm' : 'text-zinc-500 hover:text-zinc-200'}`}>
+            <button key={id} type="button" aria-pressed={tab === id} disabled={busy || serverStopped} onClick={() => { setTab(id); setNotice(''); setMutationError(''); setConfirmShutdown(false); setShutdownError(''); }} className={`flex-1 rounded-lg px-2 py-2 text-xs font-medium capitalize transition-colors ${tab === id ? 'bg-white/[0.12] text-white shadow-sm' : 'text-zinc-500 hover:text-zinc-200'}`}>
               {id}
             </button>
           ))}
@@ -284,7 +305,7 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
               </section>
             </>
           )}
-          {config && tab === 'general' && (
+          {config && tab === 'general' && !serverStopped && (
             <form className="space-y-4" onSubmit={event => { event.preventDefault(); saveGeneral(); }}>
               <section className={panel}>
                 <h3 className={title}>Host</h3>
@@ -314,6 +335,30 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
               </section>
               <button className={primary} type="submit" disabled={busy || !nodeName.trim() || (!!pin && !/^[0-9]{4,}$/.test(pin))}>Save</button>
             </form>
+          )}
+          {config && tab === 'general' && (
+            <section className="space-y-3 rounded-2xl border border-rose-400/15 bg-white/[0.025] p-4">
+              {serverStopped ? (
+                <p role="status" className="text-sm text-zinc-300">Relay server stopped. You can close this tab.</p>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <h3 className={title}>Relay server</h3>
+                      <p id="shutdown-description" className="text-xs text-zinc-500">{confirmShutdown ? 'Stop sharing and disconnect all devices?' : 'Stop Relay on this host.'}</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {confirmShutdown && <button type="button" className={button} disabled={busy} onClick={() => { setConfirmShutdown(false); setShutdownError(''); }}>Cancel</button>}
+                      <button type="button" aria-describedby="shutdown-description" disabled={busy} className={dangerButton} onClick={() => {
+                        if (confirmShutdown) void stopServer();
+                        else setConfirmShutdown(true);
+                      }}>{confirmShutdown ? 'Confirm Stop' : 'Stop Relay Server'}</button>
+                    </div>
+                  </div>
+                  {shutdownError && <p role="alert" className="text-xs text-rose-300">Could not stop Relay. {shutdownError}</p>}
+                </>
+              )}
+            </section>
           )}
           {config && tab === 'devices' && (
             <>

@@ -105,6 +105,10 @@ export function updateAdminSettings(settings: AdminSettings): Promise<AdminConfi
   return adminRequest('settings', 'POST', settings);
 }
 
+export function shutdownServer(): Promise<{ ok: boolean }> {
+  return adminRequest('shutdown', 'POST');
+}
+
 export function fetchHostFS(path?: string): Promise<HostFSListing> {
   return adminRequest(path === undefined ? 'fs' : `fs?path=${encodeURIComponent(path)}`);
 }

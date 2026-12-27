@@ -233,6 +233,8 @@ func loadConfig(opts options) (*config.Config, error) {
 }
 
 func run(ctx context.Context, opts options, output io.Writer, ready func(string)) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	path, err := resolveConfigPath(opts.config)
 	if err != nil {
 		return err
@@ -277,6 +279,7 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	app := server.New(cfg, roots, indexer, server.InfoProvider{URLs: urls, MDNSURL: mdnsURL},
 		&thumbs.Generator{CacheDir: cfg.CacheDir}, archive.Streamer{})
 	app.ConfigPath = path
+	app.OnShutdown = stop
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)

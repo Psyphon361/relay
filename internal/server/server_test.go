@@ -776,6 +776,7 @@ func TestLoopbackAdminAndInfo(t *testing.T) {
 		{"GET", "/config"}, {"POST", "/roots"}, {"DELETE", "/roots/media"},
 		{"POST", "/settings"}, {"GET", "/fs"}, {"GET", "/peers"},
 		{"POST", "/peers/pair-code"}, {"POST", "/peers/pair"}, {"DELETE", "/peers/other"},
+		{"POST", "/shutdown"},
 	}
 	for _, client := range []struct {
 		addr, host string
@@ -826,6 +827,45 @@ func TestLoopbackAdminAndInfo(t *testing.T) {
 				t.Fatalf("cross-site DELETE %s with %+v: %d", path, header, w.Code)
 			}
 		}
+	}
+}
+
+func TestAdminShutdown(t *testing.T) {
+	s, _ := newTestServer(t, "1234", false)
+	called := make(chan struct{}, 1)
+	s.OnShutdown = func() { called <- struct{}{} }
+	const path = "/api/v1/admin/shutdown"
+	for _, header := range []struct{ name, value string }{
+		{"Origin", "http://evil.test"}, {"Sec-Fetch-Site", "cross-site"},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "http://localhost:8080"+path, nil)
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set(header.name, header.value)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin shutdown with %+v: %d", header, w.Code)
+		}
+	}
+	if w := loopbackRequest(s, http.MethodGet, path, nil); w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("GET shutdown: %d %v", w.Code, w.Header())
+	}
+	select {
+	case <-called:
+		t.Fatal("rejected request triggered shutdown")
+	case <-time.After(200 * time.Millisecond):
+	}
+	w := loopbackRequest(s, http.MethodPost, path, nil)
+	result := decodeResponse[struct {
+		OK bool `json:"ok"`
+	}](t, w, http.StatusOK)
+	if !result.OK || !w.Flushed {
+		t.Fatalf("shutdown response: %s, flushed: %v", w.Body.String(), w.Flushed)
+	}
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown callback was not invoked")
 	}
 }
 

@@ -63,6 +63,8 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		method, handler = http.MethodPost, s.handleAddRoot
 	case "/api/v1/admin/settings":
 		method, handler = http.MethodPost, s.handleSettings
+	case "/api/v1/admin/shutdown":
+		method, handler = http.MethodPost, s.handleShutdown
 	case "/api/v1/admin/peers":
 		method = http.MethodGet
 		handler = func(w http.ResponseWriter, r *http.Request) { s.writePeers(w, r, http.StatusOK) }
@@ -87,6 +89,16 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handler(w, r)
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	if s.OnShutdown != nil {
+		time.AfterFunc(100*time.Millisecond, s.OnShutdown)
+	}
 }
 
 func (s *Server) validateStorage(cfg *config.Config) error {

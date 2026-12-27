@@ -40,9 +40,10 @@ type Server struct {
 	cfg        config.Config
 	cfgMu      sync.RWMutex
 	mutationMu sync.Mutex
-	// ConfigPath and PeerClient may be set before serving requests.
+	// ConfigPath, PeerClient and OnShutdown may be set before serving requests.
 	ConfigPath     string
 	PeerClient     *http.Client
+	OnShutdown     func()
 	pairing        federation.PairingManager
 	peerTokens     map[string]string
 	peerTokensPath string
