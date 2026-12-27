@@ -35,11 +35,18 @@ type uploadedFile struct {
 }
 
 func (s *Server) uploadEnabled() bool {
-	if s.cfg.ReadOnly || s.cfg.UploadRootID == "" {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	cfg := s.cfg
+	if cfg.ReadOnly || cfg.UploadRootID == "" {
 		return false
 	}
-	_, _, err := s.roots.OpenRoot(s.cfg.UploadRootID)
-	return err == nil
+	lease, err := s.roots.AcquireRoot(cfg.UploadRootID)
+	if err != nil {
+		return false
+	}
+	defer lease.Release()
+	return true
 }
 
 type contextReader struct {
@@ -180,11 +187,21 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	}
-	root, _, err := s.roots.OpenRoot(s.cfg.UploadRootID)
+	s.cfgMu.RLock()
+	cfg := s.cfg
+	if cfg.ReadOnly || cfg.UploadRootID == "" {
+		s.cfgMu.RUnlock()
+		apiError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	lease, err := s.roots.AcquireRoot(cfg.UploadRootID)
+	s.cfgMu.RUnlock()
 	if err != nil {
 		apiError(w, http.StatusForbidden, "read_only")
 		return
 	}
+	defer lease.Release()
+	root := lease.Root
 	limit := s.MaxUploadBytes
 	if limit <= 0 {
 		limit = DefaultMaxUploadBytes

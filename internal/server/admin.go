@@ -1,0 +1,351 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"relay/internal/config"
+	"relay/internal/federation"
+)
+
+type publicPeer struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	BaseURL string `json:"baseUrl"`
+	Online  bool   `json:"online"`
+}
+
+func (s *Server) pairedPeers(cfg config.Config) []publicPeer {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	peers := make([]publicPeer, 0, len(cfg.Peers))
+	for _, peer := range cfg.Peers {
+		peers = append(peers, publicPeer{peer.ID, peer.Name, peer.BaseURL, s.peerOnline[peer.ID]})
+	}
+	return peers
+}
+
+func (s *Server) writeAdminConfig(w http.ResponseWriter, status int) {
+	cfg := s.configSnapshot()
+	writeJSON(w, status, map[string]any{
+		"nodeId": cfg.NodeID, "nodeName": cfg.NodeName, "hostname": cfg.Hostname,
+		"port": cfg.Port, "readOnly": cfg.ReadOnly, "hasPin": cfg.PIN != "",
+		"uploadRootId": cfg.UploadRootID, "roots": cfg.Roots, "peers": s.pairedPeers(cfg),
+	})
+}
+
+func decodeAdmin(w http.ResponseWriter, r *http.Request, dest any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(dest); err != nil {
+		apiError(w, http.StatusBadRequest, "invalid_request")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var method string
+	var handler http.HandlerFunc
+	switch r.URL.Path {
+	case "/api/v1/admin/config":
+		method = http.MethodGet
+		handler = func(w http.ResponseWriter, r *http.Request) { s.writeAdminConfig(w, http.StatusOK) }
+	case "/api/v1/admin/fs":
+		method, handler = http.MethodGet, s.handleHostFS
+	case "/api/v1/admin/roots":
+		method, handler = http.MethodPost, s.handleAddRoot
+	case "/api/v1/admin/settings":
+		method, handler = http.MethodPost, s.handleSettings
+	case "/api/v1/admin/peers":
+		method = http.MethodGet
+		handler = func(w http.ResponseWriter, r *http.Request) { s.writePeers(w, r, http.StatusOK) }
+	case "/api/v1/admin/peers/pair-code":
+		method, handler = http.MethodPost, s.handlePairCode
+	case "/api/v1/admin/peers/pair":
+		method, handler = http.MethodPost, s.handlePairPeer
+	default:
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/roots/"):
+			method, handler = http.MethodDelete, s.handleDeleteRoot
+		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/peers/"):
+			method, handler = http.MethodDelete, s.handleDeletePeer
+		default:
+			apiError(w, http.StatusNotFound, "not_found")
+			return
+		}
+	}
+	if r.Method != method && !(method == http.MethodGet && r.Method == http.MethodHead) {
+		w.Header().Set("Allow", method)
+		apiError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	handler(w, r)
+}
+
+func (s *Server) validateStorage(cfg *config.Config) error {
+	if err := config.ValidateStorage(s.ConfigPath, cfg); err != nil {
+		return err
+	}
+	if s.ConfigPath != "" {
+		return config.ValidateStorage(s.tokenPath(), cfg)
+	}
+	return nil
+}
+
+// commitConfig runs under mutationMu. Publish after persistence succeeds.
+func (s *Server) commitConfig(next config.Config, rootsChanged, resetPIN bool) error {
+	old := s.configSnapshot()
+	if err := s.validateStorage(&next); err != nil {
+		return err
+	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if rootsChanged {
+		if err := s.roots.Reload(&next); err != nil {
+			return err
+		}
+	}
+	if s.ConfigPath != "" {
+		if err := config.Save(s.ConfigPath, &next); err != nil {
+			if rootsChanged {
+				return errors.Join(err, s.roots.Reload(&old))
+			}
+			return err
+		}
+	}
+	if resetPIN || old.PIN != next.PIN {
+		rand.Read(s.secret[:])
+		s.authMu.Lock()
+		clear(s.sessions)
+		clear(s.attempts)
+		s.authMu.Unlock()
+	}
+	s.cfg = cloneConfig(next)
+	if rootsChanged || old.NodeName != next.NodeName || old.PIN != next.PIN {
+		s.indexer.SetConfig(&next)
+		s.refreshAsync()
+	}
+	return nil
+}
+
+func (s *Server) handleHostFS(w http.ResponseWriter, r *http.Request) {
+	listing, err := config.ListHostDirs(r.URL.Query().Get("path"))
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "invalid_path")
+		return
+	}
+	writeJSON(w, http.StatusOK, listing)
+}
+
+func (s *Server) handleAddRoot(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if !decodeAdmin(w, r, &body) {
+		return
+	}
+	if strings.TrimSpace(body.Path) == "" {
+		apiError(w, http.StatusBadRequest, "invalid_path")
+		return
+	}
+	absolute, err := filepath.Abs(body.Path)
+	if err == nil {
+		absolute, err = filepath.EvalSymlinks(absolute)
+	}
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "invalid_path")
+		return
+	}
+	info, err := os.Stat(absolute)
+	if err != nil || !info.IsDir() {
+		apiError(w, http.StatusBadRequest, "invalid_path")
+		return
+	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	next := cloneConfig(s.configSnapshot())
+	for _, root := range next.Roots {
+		if existing, err := os.Stat(root.Path); err == nil && os.SameFile(info, existing) {
+			apiError(w, http.StatusBadRequest, "duplicate_root")
+			return
+		}
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = filepath.Base(absolute)
+	}
+	next.Roots = append(next.Roots, config.RootConfig{ID: randomToken(), Name: name, Path: absolute})
+	if err := s.validateStorage(&next); err != nil {
+		apiError(w, http.StatusBadRequest, "invalid_root")
+		return
+	}
+	if err := s.commitConfig(next, true, false); err != nil {
+		apiError(w, http.StatusInternalServerError, "save_failed")
+		return
+	}
+	s.writeAdminConfig(w, http.StatusCreated)
+}
+
+func (s *Server) handleDeleteRoot(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/roots/")
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	next := cloneConfig(s.configSnapshot())
+	pos := slices.IndexFunc(next.Roots, func(root config.RootConfig) bool { return root.ID == id })
+	if pos < 0 {
+		apiError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	next.Roots = slices.Delete(next.Roots, pos, pos+1)
+	if next.UploadRootID == id {
+		next.UploadRootID = ""
+	}
+	if err := s.commitConfig(next, true, false); err != nil {
+		apiError(w, http.StatusInternalServerError, "save_failed")
+		return
+	}
+	s.writeAdminConfig(w, http.StatusOK)
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		NodeName     *string `json:"nodeName"`
+		ReadOnly     *bool   `json:"readOnly"`
+		UploadRootID *string `json:"uploadRootId"`
+		PIN          *string `json:"pin"`
+		ClearPIN     bool    `json:"clearPin"`
+	}
+	if !decodeAdmin(w, r, &body) {
+		return
+	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	next := cloneConfig(s.configSnapshot())
+	if body.NodeName != nil {
+		next.NodeName = strings.TrimSpace(*body.NodeName)
+		if next.NodeName == "" {
+			apiError(w, http.StatusBadRequest, "invalid_node_name")
+			return
+		}
+	}
+	if body.ReadOnly != nil {
+		next.ReadOnly = *body.ReadOnly
+	}
+	if body.UploadRootID != nil {
+		next.UploadRootID = *body.UploadRootID
+		if next.UploadRootID != "" && !slices.ContainsFunc(next.Roots, func(root config.RootConfig) bool { return root.ID == next.UploadRootID }) {
+			apiError(w, http.StatusBadRequest, "invalid_upload_root")
+			return
+		}
+	}
+	if body.ClearPIN {
+		next.PIN = ""
+	} else if body.PIN != nil {
+		next.PIN = *body.PIN
+		if len(next.PIN) < 4 || strings.ContainsFunc(next.PIN, func(r rune) bool { return r < '0' || r > '9' }) {
+			apiError(w, http.StatusBadRequest, "invalid_pin")
+			return
+		}
+	}
+	if err := s.commitConfig(next, false, body.PIN != nil || body.ClearPIN); err != nil {
+		apiError(w, http.StatusInternalServerError, "save_failed")
+		return
+	}
+	s.writeAdminConfig(w, http.StatusOK)
+}
+
+func (s *Server) writePeers(w http.ResponseWriter, r *http.Request, status int) {
+	cfg := s.configSnapshot()
+	discovered := federation.DiscoverPeers(r.Context(), cfg.NodeID, 750*time.Millisecond)
+	discovered = slices.DeleteFunc(discovered, func(peer federation.DiscoveredPeer) bool {
+		return slices.ContainsFunc(cfg.Peers, func(p config.PeerConfig) bool { return p.ID == peer.ID })
+	})
+	writeJSON(w, status, map[string]any{"paired": s.pairedPeers(cfg), "discovered": discovered})
+}
+
+func (s *Server) handlePairCode(w http.ResponseWriter, r *http.Request) {
+	code, expiry, err := s.pairing.GenerateCode()
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "pairing_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"code": code, "expiresAt": expiry.UTC()})
+}
+
+func (s *Server) handlePairPeer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		BaseURL string `json:"baseUrl"`
+		Code    string `json:"code"`
+	}
+	if !decodeAdmin(w, r, &body) {
+		return
+	}
+	cfg := s.configSnapshot()
+	peer, err := federation.PairWithPeer(r.Context(), s.PeerClient, body.BaseURL, body.Code, cfg.NodeID, cfg.NodeName)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "pairing_failed")
+		return
+	}
+	s.mutationMu.Lock()
+	next := cloneConfig(s.configSnapshot())
+	next.Peers = slices.DeleteFunc(next.Peers, func(p config.PeerConfig) bool { return p.ID == peer.ID })
+	next.Peers = append(next.Peers, peer)
+	err = s.commitConfig(next, false, false)
+	if err == nil {
+		s.cfgMu.Lock()
+		s.peerOnline[peer.ID] = true
+		s.cfgMu.Unlock()
+	}
+	s.mutationMu.Unlock()
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "save_failed")
+		return
+	}
+	s.writePeers(w, r, http.StatusCreated)
+}
+
+func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/peers/")
+	s.mutationMu.Lock()
+	next := cloneConfig(s.configSnapshot())
+	pos := slices.IndexFunc(next.Peers, func(peer config.PeerConfig) bool { return peer.ID == id })
+	if err := s.loadPeerTokens(); err != nil {
+		s.mutationMu.Unlock()
+		apiError(w, http.StatusInternalServerError, "save_failed")
+		return
+	}
+	_, inbound := s.peerTokens[id]
+	if pos < 0 && !inbound {
+		s.mutationMu.Unlock()
+		apiError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if inbound {
+		if err := s.revokePeerToken(id); err != nil {
+			s.mutationMu.Unlock()
+			apiError(w, http.StatusInternalServerError, "save_failed")
+			return
+		}
+	}
+	if pos >= 0 {
+		next.Peers = slices.Delete(next.Peers, pos, pos+1)
+		if err := s.commitConfig(next, false, false); err != nil {
+			s.mutationMu.Unlock()
+			apiError(w, http.StatusInternalServerError, "save_failed")
+			return
+		}
+		s.cfgMu.Lock()
+		delete(s.peerOnline, id)
+		s.cfgMu.Unlock()
+	}
+	s.mutationMu.Unlock()
+	s.writePeers(w, r, http.StatusOK)
+}

@@ -21,20 +21,37 @@ import (
 )
 
 func TestParseFlags(t *testing.T) {
-	opts, err := parseFlags([]string{"--dir", "one", "--dir", "two", "--upload-dir", "uploads", "--pin", "0123", "--read-only", "--port", "0", "--name", "Media", "--hostname", "home", "--no-mdns"}, io.Discard)
+	opts, err := parseFlags([]string{"--dir", "one", "--dir", "two", "--upload-dir", "uploads", "--pin", "0123", "--read-only", "--port", "0", "--name", "Media", "--hostname", "home", "--no-mdns", "--no-open"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(opts.dirs, ",") != "one,two" || opts.uploadDir != "uploads" || opts.pin != "0123" || !opts.readOnly || opts.port != 0 || opts.name != "Media" || opts.hostname != "home" || !opts.noMDNS {
+	if strings.Join(opts.dirs, ",") != "one,two" || opts.uploadDir != "uploads" || opts.pin != "0123" || !opts.readOnly || opts.port != 0 || opts.name != "Media" || opts.hostname != "home" || !opts.noMDNS || !opts.noOpen {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
 	defaults, err := parseFlags(nil, io.Discard)
-	if err != nil || defaults.port != 8080 || defaults.hostname != "relay" || len(defaults.explicit) != 0 {
+	if err != nil || defaults.port != 8080 || defaults.hostname != "relay" || defaults.noOpen || len(defaults.explicit) != 0 {
 		t.Fatalf("unexpected defaults: %+v, %v", defaults, err)
 	}
 	for _, args := range [][]string{{"--pin", "123"}, {"--pin", "12a4"}, {"--pin", "１２３４"}, {"--port", "65536"}, {"--port", "-1"}} {
 		if _, err := parseFlags(args, io.Discard); err == nil {
 			t.Errorf("expected error for %v", args)
+		}
+	}
+}
+
+func TestLoadConfigEmptyRoots(t *testing.T) {
+	settings := filepath.Join(t.TempDir(), "relay.json")
+	opts, err := parseFlags([]string{"--config", settings, "--cache-dir", t.TempDir()}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		cfg, err := loadConfig(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Roots) != 0 || cfg.UploadRootID != "" {
+			t.Fatalf("unexpected share on startup: %+v", cfg)
 		}
 	}
 }
@@ -74,12 +91,21 @@ func TestConfigOverrides(t *testing.T) {
 }
 
 func TestRunHTTP(t *testing.T) {
-	media := t.TempDir()
-	if err := os.WriteFile(filepath.Join(media, "Movie.mp4"), []byte("video"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("with root", func(t *testing.T) { testRunHTTP(t, true) })
+	t.Run("without roots", func(t *testing.T) { testRunHTTP(t, false) })
+}
+
+func testRunHTTP(t *testing.T, withRoot bool) {
 	settings := filepath.Join(t.TempDir(), "relay.json")
-	opts, err := parseFlags([]string{"--dir", media, "--config", settings, "--cache-dir", t.TempDir(), "--port", "0", "--name", "Test Relay", "--no-mdns"}, io.Discard)
+	args := []string{"--config", settings, "--cache-dir", t.TempDir(), "--port", "0", "--name", "Test Relay", "--no-mdns", "--no-open"}
+	if withRoot {
+		media := t.TempDir()
+		if err := os.WriteFile(filepath.Join(media, "Movie.mp4"), []byte("video"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "--dir", media)
+	}
+	opts, err := parseFlags(args, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,12 +164,15 @@ func TestRunHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.NodeName != "Test Relay" || strconv.Itoa(info.Port) != address.Port() || !info.UploadEnabled || info.MDNSURL != "" {
+	if info.NodeName != "Test Relay" || strconv.Itoa(info.Port) != address.Port() || info.UploadEnabled != withRoot || info.MDNSURL != "" {
 		t.Fatalf("unexpected server info: %+v", info)
 	}
 	var snapshot library.Snapshot
 	get("/api/v1/library", &snapshot)
-	if len(snapshot.Movies) != 1 || snapshot.Movies[0].RelPath != "Movie.mp4" {
+	if withRoot && (len(snapshot.Movies) != 1 || snapshot.Movies[0].RelPath != "Movie.mp4") {
+		t.Fatalf("unexpected movies: %+v", snapshot.Movies)
+	}
+	if !withRoot && len(snapshot.Movies) != 0 {
 		t.Fatalf("unexpected movies: %+v", snapshot.Movies)
 	}
 	cancel()

@@ -21,6 +21,7 @@ import (
 type Snapshot struct {
 	NodeID      string       `json:"nodeId"`
 	NodeName    string       `json:"nodeName"`
+	Nodes       []Node       `json:"nodes"`
 	ScannedAt   time.Time    `json:"scannedAt"`
 	Movies      []MediaItem  `json:"movies"`
 	Shows       []Show       `json:"shows"`
@@ -29,9 +30,18 @@ type Snapshot struct {
 	Other       []MediaItem  `json:"other"`
 }
 
+type Node struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Local   bool   `json:"local"`
+	Online  bool   `json:"online"`
+	BaseURL string `json:"baseUrl,omitempty"`
+}
+
 type MediaItem struct {
 	ID                string          `json:"id"`
 	NodeID            string          `json:"nodeId"`
+	NodeName          string          `json:"nodeName"`
 	RootID            string          `json:"rootId"`
 	RelPath           string          `json:"relPath"`
 	Album             string          `json:"album,omitempty"`
@@ -62,6 +72,7 @@ type SubtitleTrack struct {
 type Show struct {
 	ID           string        `json:"id"`
 	NodeID       string        `json:"nodeId"`
+	NodeName     string        `json:"nodeName"`
 	RootID       string        `json:"rootId"`
 	RelPath      string        `json:"relPath"`
 	Title        string        `json:"title"`
@@ -77,6 +88,8 @@ type SeasonGroup struct {
 }
 
 type PhotoAlbum struct {
+	NodeID        string `json:"nodeId"`
+	NodeName      string `json:"nodeName"`
 	RootID        string `json:"rootId"`
 	RelPath       string `json:"relPath"`
 	Title         string `json:"title"`
@@ -86,13 +99,19 @@ type PhotoAlbum struct {
 }
 
 type Indexer struct {
-	nodeID   string
-	nodeName string
-	pin      bool
 	roots    *config.RootManager
 	current  atomic.Pointer[Snapshot]
 	mu       sync.Mutex
+	cfg      *scanConfig
 	inflight *refresh
+}
+
+// Each scan uses an immutable copy of the configuration relevant to indexing.
+type scanConfig struct {
+	nodeID   string
+	nodeName string
+	pin      bool
+	roots    []config.RootConfig
 }
 
 type refresh struct {
@@ -102,14 +121,27 @@ type refresh struct {
 }
 
 func NewIndexer(cfg *config.Config, roots *config.RootManager) *Indexer {
-	indexer := &Indexer{nodeID: cfg.NodeID, nodeName: cfg.NodeName, pin: cfg.PIN != "", roots: roots}
-	indexer.current.Store(indexer.emptySnapshot())
+	indexer := &Indexer{roots: roots}
+	indexer.SetConfig(cfg)
 	return indexer
 }
 
-func (i *Indexer) emptySnapshot() *Snapshot {
+// SetConfig invalidates the index and any in-flight scan using the old config.
+func (i *Indexer) SetConfig(cfg *config.Config) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.cfg = &scanConfig{
+		nodeID: cfg.NodeID, nodeName: cfg.NodeName, pin: cfg.PIN != "",
+		roots: append([]config.RootConfig(nil), cfg.Roots...),
+	}
+	i.inflight = nil
+	i.current.Store(i.cfg.emptySnapshot())
+}
+
+func (cfg *scanConfig) emptySnapshot() *Snapshot {
 	return &Snapshot{
-		NodeID: i.nodeID, NodeName: i.nodeName,
+		NodeID: cfg.nodeID, NodeName: cfg.nodeName,
+		Nodes:  []Node{{ID: cfg.nodeID, Name: cfg.nodeName, Local: true, Online: true}},
 		Movies: []MediaItem{}, Shows: []Show{}, Photos: []MediaItem{},
 		PhotoAlbums: []PhotoAlbum{}, Other: []MediaItem{},
 	}
@@ -137,17 +169,22 @@ func (i *Indexer) Refresh(ctx context.Context) (*Snapshot, error) {
 	}
 	pending := &refresh{done: make(chan struct{})}
 	i.inflight = pending
+	cfg := i.cfg
 	i.mu.Unlock()
 
-	snapshot, err := i.scan(ctx)
+	snapshot, err := i.scan(ctx, cfg)
 	i.mu.Lock()
+	if i.inflight != pending {
+		err = fmt.Errorf("index configuration changed during scan")
+	} else {
+		i.inflight = nil
+	}
 	if err == nil {
 		i.current.Store(snapshot)
 	} else {
 		snapshot = i.Snapshot()
 	}
 	pending.snapshot, pending.err = snapshot, err
-	i.inflight = nil
 	close(pending.done)
 	i.mu.Unlock()
 	return snapshot, err
@@ -158,99 +195,13 @@ type showGroup struct {
 	seasons map[int][]MediaItem
 }
 
-func (i *Indexer) scan(ctx context.Context) (*Snapshot, error) {
-	snapshot := i.emptySnapshot()
+func (i *Indexer) scan(ctx context.Context, cfg *scanConfig) (*Snapshot, error) {
+	snapshot := cfg.emptySnapshot()
 	shows := make(map[string]*showGroup)
 	albums := make(map[string]*PhotoAlbum)
-	for _, rootConfig := range i.roots.Roots() {
-		root, _, err := i.roots.OpenRoot(rootConfig.ID)
-		if err != nil {
+	for _, expectedRoot := range cfg.roots {
+		if err := i.scanRoot(ctx, cfg, expectedRoot, snapshot, shows, albums); err != nil {
 			return nil, err
-		}
-		var videos, sidecars []MediaItem
-		err = fs.WalkDir(root.FS(), ".", func(rel string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if rel == "." {
-				return nil
-			}
-			validated, err := config.SanitizeRelPath(rel)
-			if strings.HasPrefix(entry.Name(), ".") || err != nil || validated != rel {
-				if entry.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
-				return nil
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() {
-				return nil
-			}
-			item := i.media(rootConfig.ID, rel, info)
-			switch item.Kind {
-			case "video":
-				videos = append(videos, item)
-			case "photo":
-				item.Album = parentPath(rel)
-				snapshot.Photos = append(snapshot.Photos, item)
-				id := i.identity(rootConfig.ID, item.Album)
-				album := albums[id]
-				if album == nil {
-					album = &PhotoAlbum{RootID: rootConfig.ID, RelPath: item.Album,
-						Title: folderTitle(rootConfig, item.Album), CoverThumbURL: item.ThumbURL,
-						ZipURL: "/api/v1/zip?root=" + url.QueryEscape(rootConfig.ID) +
-							"&path=" + url.QueryEscape(item.Album)}
-					albums[id] = album
-				}
-				album.Count++
-			default:
-				if item.Ext == ".srt" || item.Ext == ".vtt" {
-					sidecars = append(sidecars, item)
-				} else {
-					snapshot.Other = append(snapshot.Other, item)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("scan root %q: %w", rootConfig.ID, err)
-		}
-		unmatched, err := matchSubtitles(ctx, videos, sidecars)
-		if err != nil {
-			return nil, err
-		}
-		snapshot.Other = append(snapshot.Other, unmatched...)
-		for _, item := range videos {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			showPath, season, episode, ok := episodeLocation(item.RelPath, item.Title)
-			if !ok {
-				snapshot.Movies = append(snapshot.Movies, item)
-				continue
-			}
-			item.Season, item.Episode = season, episode
-			id := i.identity(rootConfig.ID, showPath)
-			group := shows[id]
-			if group == nil {
-				group = &showGroup{
-					show: Show{ID: id, NodeID: i.nodeID, RootID: rootConfig.ID,
-						RelPath: showPath, Title: folderTitle(rootConfig, showPath)},
-					seasons: make(map[int][]MediaItem),
-				}
-				shows[id] = group
-			}
-			group.seasons[season] = append(group.seasons[season], item)
-			group.show.EpisodeCount++
 		}
 	}
 	for _, group := range shows {
@@ -292,6 +243,104 @@ func (i *Indexer) scan(ctx context.Context) (*Snapshot, error) {
 	}
 	snapshot.ScannedAt = time.Now().UTC()
 	return snapshot, nil
+}
+
+func (i *Indexer) scanRoot(ctx context.Context, cfg *scanConfig, expectedRoot config.RootConfig, snapshot *Snapshot, shows map[string]*showGroup, albums map[string]*PhotoAlbum) error {
+	lease, err := i.roots.AcquireRoot(expectedRoot.ID)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+	rootConfig := lease.Config
+	if rootConfig != expectedRoot {
+		return fmt.Errorf("root %q configuration changed during scan", rootConfig.ID)
+	}
+	var videos, sidecars []MediaItem
+	err = fs.WalkDir(lease.Root.FS(), ".", func(rel string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		validated, err := config.SanitizeRelPath(rel)
+		if strings.HasPrefix(entry.Name(), ".") || err != nil || validated != rel {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		item := cfg.media(rootConfig.ID, rel, info)
+		switch item.Kind {
+		case "video":
+			videos = append(videos, item)
+		case "photo":
+			item.Album = parentPath(rel)
+			snapshot.Photos = append(snapshot.Photos, item)
+			id := cfg.identity(rootConfig.ID, item.Album)
+			album := albums[id]
+			if album == nil {
+				album = &PhotoAlbum{NodeID: cfg.nodeID, NodeName: cfg.nodeName, RootID: rootConfig.ID, RelPath: item.Album,
+					Title: folderTitle(rootConfig, item.Album), CoverThumbURL: item.ThumbURL,
+					ZipURL: "/api/v1/zip?root=" + url.QueryEscape(rootConfig.ID) +
+						"&path=" + url.QueryEscape(item.Album)}
+				albums[id] = album
+			}
+			album.Count++
+		default:
+			if item.Ext == ".srt" || item.Ext == ".vtt" {
+				sidecars = append(sidecars, item)
+			} else {
+				snapshot.Other = append(snapshot.Other, item)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("scan root %q: %w", rootConfig.ID, err)
+	}
+	unmatched, err := matchSubtitles(ctx, videos, sidecars)
+	if err != nil {
+		return err
+	}
+	snapshot.Other = append(snapshot.Other, unmatched...)
+	for _, item := range videos {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		showPath, season, episode, ok := episodeLocation(item.RelPath, item.Title)
+		if !ok {
+			snapshot.Movies = append(snapshot.Movies, item)
+			continue
+		}
+		item.Season, item.Episode = season, episode
+		id := cfg.identity(rootConfig.ID, showPath)
+		group := shows[id]
+		if group == nil {
+			group = &showGroup{
+				show: Show{ID: id, NodeID: cfg.nodeID, NodeName: cfg.nodeName, RootID: rootConfig.ID,
+					RelPath: showPath, Title: folderTitle(rootConfig, showPath)},
+				seasons: make(map[int][]MediaItem),
+			}
+			shows[id] = group
+		}
+		group.seasons[season] = append(group.seasons[season], item)
+		group.show.EpisodeCount++
+	}
+	return nil
 }
 
 // Match against complete relative basenames, including the directory, and
@@ -405,8 +454,8 @@ func subtitleLanguage(code string) string {
 	return ""
 }
 
-func (i *Indexer) identity(rootID, rel string) string {
-	return i.nodeID + ":" + rootID + ":" + rel
+func (cfg *scanConfig) identity(rootID, rel string) string {
+	return cfg.nodeID + ":" + rootID + ":" + rel
 }
 
 func sortItems(items []MediaItem) {
@@ -443,7 +492,7 @@ var photoTypes = map[string]string{
 	".heif": "image/heif", ".avif": "image/avif", ".bmp": "image/bmp",
 }
 
-func (i *Indexer) media(rootID, rel string, info fs.FileInfo) MediaItem {
+func (cfg *scanConfig) media(rootID, rel string, info fs.FileInfo) MediaItem {
 	name := path.Base(rel)
 	ext := strings.ToLower(path.Ext(name))
 	kind, contentType := "other", mime.TypeByExtension(ext)
@@ -458,12 +507,12 @@ func (i *Indexer) media(rootID, rel string, info fs.FileInfo) MediaItem {
 	suffix := mediaPathSuffix(rootID, rel)
 	stream := "/api/v1/stream/" + suffix
 	item := MediaItem{
-		ID: i.identity(rootID, rel), NodeID: i.nodeID, RootID: rootID,
+		ID: cfg.identity(rootID, rel), NodeID: cfg.nodeID, NodeName: cfg.nodeName, RootID: rootID,
 		RelPath: rel, Name: name, Title: strings.TrimSuffix(name, path.Ext(name)),
 		Kind: kind, Ext: ext, Mime: contentType, Size: info.Size(), ModTime: info.ModTime().UTC(),
 		StreamURL: stream, DownloadURL: stream + "?download=1", ThumbURL: "/api/v1/thumb/" + suffix,
 	}
-	if !i.pin {
+	if !cfg.pin {
 		item.ExternalStreamURL = stream
 	}
 	return item

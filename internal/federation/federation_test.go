@@ -146,14 +146,27 @@ func TestPeerHTTPClientBlocksRedirects(t *testing.T) {
 
 func TestPinPeerURL(t *testing.T) {
 	base := "http://peer.local:8080/"
-	path := "/api/v1/stream/movies/A%20B%2bC?t=abc%2F%2B&exp=123"
-	if got, err := PinPeerURL(base, path); got != strings.TrimRight(base, "/")+path || err != nil {
-		t.Fatalf("pinning lost escaped path or query: %q, %v", got, err)
+	for _, path := range []string{
+		"/api/v1/stream/movies/A%20B%2bC?t=abc%2F%2B&exp=123",
+		"/api/v1/thumb/movies/A%20B",
+		"/api/v1/subtitles/movies/A%20B.vtt",
+		"/api/v1/zip?root=photos&path=A%20B",
+	} {
+		if got, err := PinPeerURL(base, path); got != strings.TrimRight(base, "/")+path || err != nil {
+			t.Errorf("pinning lost escaped path or query: %q, %v", got, err)
+		}
 	}
 	for _, path := range []string{
 		"https://outside.test/api/v1/stream", "//outside.test/api/v1/stream",
 		"/api/v1/../admin", "/api/v1/%2e%2e/admin", "/api/v1/%252e%252e/admin",
 		"/api/v1/..%2fadmin", "/api/v1/%5c..%5cadmin", "/api/v1/foo#fragment", "/other",
+		"/api/v1/admin", "/api/v1/peer/library", "/api/v1/upload/movie",
+		"/api/v1/stream", "/api/v1/thumb", "/api/v1/subtitles", "/api/v1/zip/",
+		"/api/v1/zipper", "/api/v1/%73tream/movies/file", "/api/v1/stream%2fmovies/file",
+		"/api/v1/stream/movies/%2e%2e/file", "/api/v1/thumb/movies/%252e%252e/file",
+		"/api/v1/subtitles/movies/%255cfile", "/api/v1/stream/movies/%zz",
+		"/api/v1/stream/movies/%25zz", "/api/v1/stream/movies/%2525zz",
+		"/api/v1/zip?path=%zz",
 	} {
 		if _, err := PinPeerURL(base, path); err == nil {
 			t.Errorf("invalid path accepted: %q", path)

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"relay/internal/config"
+	"relay/internal/federation"
 	"relay/internal/library"
 	"relay/web"
 )
@@ -35,7 +37,16 @@ type InfoProvider struct {
 const DefaultMaxUploadBytes int64 = 20 * 1024 * 1024 * 1024
 
 type Server struct {
-	cfg            config.Config
+	cfg        config.Config
+	cfgMu      sync.RWMutex
+	mutationMu sync.Mutex
+	// ConfigPath and PeerClient may be set before serving requests.
+	ConfigPath     string
+	PeerClient     *http.Client
+	pairing        federation.PairingManager
+	peerTokens     map[string]string
+	peerTokensPath string
+	peerOnline     map[string]bool
 	roots          *config.RootManager
 	indexer        *library.Indexer
 	info           InfoProvider
@@ -66,11 +77,25 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 		panic(err)
 	}
 	info.URLs = append([]string{}, info.URLs...)
-	s := &Server{cfg: *cfg, roots: roots, indexer: indexer, info: info, thumbs: thumbs, zips: zips,
+	s := &Server{cfg: cloneConfig(*cfg), roots: roots, indexer: indexer, info: info, thumbs: thumbs, zips: zips,
 		assets: assets, sessions: make(map[string]time.Time), attempts: make(map[string][]time.Time),
-		uploads: make(chan struct{}, 4), MaxUploadBytes: DefaultMaxUploadBytes}
+		uploads: make(chan struct{}, 4), MaxUploadBytes: DefaultMaxUploadBytes,
+		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
+		peerTokens: make(map[string]string), peerOnline: make(map[string]bool)}
 	rand.Read(s.secret[:])
 	return s
+}
+
+func cloneConfig(cfg config.Config) config.Config {
+	cfg.Roots = append([]config.RootConfig{}, cfg.Roots...)
+	cfg.Peers = append([]config.PeerConfig{}, cfg.Peers...)
+	return cfg
+}
+
+func (s *Server) configSnapshot() config.Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg
 }
 
 func (s *Server) Handler() http.Handler { return s }
@@ -86,15 +111,24 @@ func apiError(w http.ResponseWriter, status int, code string) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.PIN != "" && strings.HasPrefix(r.URL.Path, "/api/v1/thumb/") {
+	admin := strings.HasPrefix(r.URL.Path, "/api/v1/admin/") || r.URL.Path == "/api/v1/admin"
+	if admin && !isLoopbackRequest(r) {
+		apiError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if s.configSnapshot().PIN != "" && strings.HasPrefix(r.URL.Path, "/api/v1/thumb/") {
 		w.Header().Set("Cache-Control", "private, no-store")
 	}
 	if !s.allowedHost(r.Host) {
 		apiError(w, http.StatusForbidden, "invalid_host")
 		return
 	}
-	if r.Method == http.MethodPost && !sameOrigin(r) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && !sameOrigin(r) {
 		apiError(w, http.StatusForbidden, "invalid_origin")
+		return
+	}
+	if admin {
+		s.handleAdmin(w, r)
 		return
 	}
 	var method string
@@ -114,7 +148,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/browse":
 		method, handler = http.MethodGet, s.handleBrowse
 	case "/api/v1/zip":
-		method, handler = http.MethodGet, s.handleZip
+		method, handler, public = http.MethodGet, s.handleZip, true
+	case "/api/v1/peer/pair":
+		method, handler, public = http.MethodPost, s.handlePeerPair, true
+	case "/api/v1/peer/library":
+		method, handler, public = http.MethodGet, s.handlePeerLibrary, true
 	case "/api/v1/upload":
 		method, handler = http.MethodPost, s.handleUpload
 	default:
@@ -122,7 +160,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(r.URL.Path, "/api/v1/stream/"):
 			method, handler, public = http.MethodGet, s.handleStream, true
 		case strings.HasPrefix(r.URL.Path, "/api/v1/thumb/"):
-			method, handler = http.MethodGet, s.handleThumb
+			method, handler, public = http.MethodGet, s.handleThumb, true
+		case strings.HasPrefix(r.URL.Path, "/api/v1/subtitles/"):
+			method, handler, public = http.MethodGet, s.handleSubtitles, true
 		case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
 			apiError(w, http.StatusNotFound, "not_found")
 			return
@@ -148,7 +188,7 @@ func (s *Server) allowedHost(host string) bool {
 		return false
 	}
 	name := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
-	if net.ParseIP(name) != nil || name == "localhost" || name == strings.TrimSuffix(strings.ToLower(s.cfg.Hostname), ".") {
+	if net.ParseIP(name) != nil || name == "localhost" || name == strings.TrimSuffix(strings.ToLower(s.configSnapshot().Hostname), ".") {
 		return true
 	}
 	for _, advertised := range append(append([]string{}, s.info.URLs...), s.info.MDNSURL) {
@@ -160,16 +200,38 @@ func (s *Server) allowedHost(host string) bool {
 	return false
 }
 
+func isLoopbackRequest(r *http.Request) bool {
+	addr, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil || !addr.Addr().Unmap().IsLoopback() {
+		return false
+	}
+	u, err := url.Parse("http://" + r.Host)
+	if err != nil || u.Host != r.Host || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(r.Host, ":") {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "localhost", "127.0.0.1":
+		return !strings.HasPrefix(r.Host, "[")
+	case "::1":
+		return strings.HasPrefix(r.Host, "[::1]")
+	}
+	return false
+}
+
 func sameOrigin(r *http.Request) bool {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
 	for _, value := range r.Header.Values("Sec-Fetch-Site") {
-		if strings.EqualFold(strings.TrimSpace(value), "cross-site") {
+		if site := strings.ToLower(strings.TrimSpace(value)); site != "same-origin" && site != "none" {
 			return false
 		}
 	}
 	for _, header := range []string{"Origin", "Referer"} {
 		for _, value := range r.Header.Values(header) {
 			u, err := url.Parse(value)
-			if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, r.Host) {
+			if err != nil || u.User != nil || u.Scheme != scheme || !strings.EqualFold(u.Host, r.Host) {
 				return false
 			}
 		}

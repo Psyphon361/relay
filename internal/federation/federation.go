@@ -245,23 +245,34 @@ func parseDiscoveredPeers(entries []*mdns.ServiceEntry, localID string) []Discov
 	return peers
 }
 
-// PinPeerURL binds an API path and its query to a validated peer origin.
+func isPeerMediaPath(path string) bool {
+	return strings.HasPrefix(path, "/api/v1/stream/") ||
+		strings.HasPrefix(path, "/api/v1/thumb/") ||
+		strings.HasPrefix(path, "/api/v1/subtitles/") ||
+		path == "/api/v1/zip"
+}
+
+// PinPeerURL binds a media API path and its query to a validated peer origin.
 func PinPeerURL(baseURL, rawPath string) (string, error) {
 	base, err := ValidatePeerBaseURL(baseURL)
 	if err != nil {
 		return "", err
 	}
+	requestPath, _, _ := strings.Cut(rawPath, "?")
 	u, err := url.Parse(rawPath)
 	if err != nil || u.IsAbs() || u.Host != "" || u.User != nil ||
 		u.Fragment != "" || strings.Contains(rawPath, "#") ||
-		!strings.HasPrefix(rawPath, "/api/v1/") {
+		!isPeerMediaPath(requestPath) {
 		return "", errors.New("invalid peer API path")
+	}
+	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+		return "", errors.New("invalid peer API query")
 	}
 	// Check the decoded path for traversal and Windows separators. Reject
 	// nested escaping that could conceal traversal from an additional decoder.
 	path := u.Path
 	for {
-		if strings.ContainsAny(path, "\\") || strings.ContainsFunc(path, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		if !isPeerMediaPath(path) || strings.ContainsAny(path, "\\") || strings.ContainsFunc(path, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 			return "", errors.New("invalid peer API path")
 		}
 		for _, component := range strings.Split(path, "/") {
@@ -270,7 +281,10 @@ func PinPeerURL(baseURL, rawPath string) (string, error) {
 			}
 		}
 		decoded, err := url.PathUnescape(path)
-		if err != nil || decoded == path {
+		if err != nil {
+			return "", errors.New("invalid peer API path")
+		}
+		if decoded == path {
 			break
 		}
 		path = decoded
@@ -314,11 +328,11 @@ func PairWithPeer(ctx context.Context, client *http.Client, baseURL, code, local
 func FetchPeerLibrary(ctx context.Context, client *http.Client, peer config.PeerConfig, dest any) error {
 	ctx, cancel := context.WithTimeout(ctx, libraryTimeout)
 	defer cancel()
-	endpoint, err := PinPeerURL(peer.BaseURL, "/api/v1/peer/library")
+	base, err := ValidatePeerBaseURL(peer.BaseURL)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String()+"/api/v1/peer/library", nil)
 	if err != nil {
 		return errors.New("invalid peer library request")
 	}

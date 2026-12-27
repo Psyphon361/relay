@@ -748,3 +748,592 @@ func TestProtectedThumbnailCache(t *testing.T) {
 		t.Fatalf("missing protected thumbnail: %d %v", w.Code, w.Header())
 	}
 }
+
+func loopbackRequest(s *Server, method, target string, body io.Reader) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, "http://localhost:8080"+target, body)
+	r.RemoteAddr = "127.0.0.1:12345"
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func decodeResponse[T any](t *testing.T, w *httptest.ResponseRecorder, status int) T {
+	t.Helper()
+	var result T
+	if w.Code != status {
+		t.Fatalf("response: got %d, want %d: %s", w.Code, status, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return result
+}
+
+func TestLoopbackAdminAndInfo(t *testing.T) {
+	s, _ := newTestServer(t, "1234", false)
+	endpoints := []struct{ method, path string }{
+		{"GET", "/config"}, {"POST", "/roots"}, {"DELETE", "/roots/media"},
+		{"POST", "/settings"}, {"GET", "/fs"}, {"GET", "/peers"},
+		{"POST", "/peers/pair-code"}, {"POST", "/peers/pair"}, {"DELETE", "/peers/other"},
+	}
+	for _, client := range []struct {
+		addr, host string
+		local      bool
+	}{
+		{"192.168.1.10:1234", "localhost:8080", false},
+		{"127.0.0.1:1234", "192.168.1.10:8080", false},
+		{"127.0.0.1:1234", "relay.local", false},
+		{"127.0.0.1:1234", "localhost:8080", true},
+		{"127.0.0.1:1234", "127.0.0.1:8080", true},
+		{"[::1]:1234", "[::1]:8080", true},
+	} {
+		send := func(method, target string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(method, "http://"+client.host+target, nil)
+			r.RemoteAddr = client.addr
+			r.Header.Set("X-Forwarded-For", "127.0.0.1")
+			r.Header.Set("X-Forwarded-Host", "localhost")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			return w
+		}
+		info := decodeResponse[struct {
+			IsLocalHost bool `json:"isLocalHost"`
+		}](t, send("GET", "/api/v1/info"), 200)
+		if info.IsLocalHost != client.local {
+			t.Fatalf("local host for %+v: %v", client, info.IsLocalHost)
+		}
+		if client.local {
+			if w := send("GET", "/api/v1/admin/config"); w.Code != 200 {
+				t.Fatalf("local admin: %d", w.Code)
+			}
+			continue
+		}
+		for _, endpoint := range endpoints {
+			if w := send(endpoint.method, "/api/v1/admin"+endpoint.path); w.Code != 403 {
+				t.Fatalf("admin %+v from %+v: %d", endpoint, client, w.Code)
+			}
+		}
+	}
+	for _, header := range []struct{ name, value string }{{"Origin", "http://evil.test"}, {"Sec-Fetch-Site", "cross-site"}} {
+		for _, path := range []string{"/roots/media", "/peers/other"} {
+			r := httptest.NewRequest("DELETE", "http://localhost:8080/api/v1/admin"+path, nil)
+			r.RemoteAddr = "127.0.0.1:1234"
+			r.Header.Set(header.name, header.value)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != 403 {
+				t.Fatalf("cross-site DELETE %s with %+v: %d", path, header, w.Code)
+			}
+		}
+	}
+}
+
+func newConfiguredTestServer(t *testing.T, node, pin string) (*Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	rootDir := filepath.Join(dir, "media")
+	if err := os.Mkdir(rootDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{NodeID: node, NodeName: node, Hostname: "relay.local", Port: 8080,
+		PIN: pin, UploadRootID: "media", CacheDir: filepath.Join(dir, "cache"),
+		Roots: []config.RootConfig{{ID: "media", Name: "Media", Path: rootDir}}}
+	path := filepath.Join(dir, "private", "relay.json")
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := config.NewRootManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(cfg, roots, library.NewIndexer(cfg, roots), InfoProvider{}, testThumb{}, testZip{})
+	s.ConfigPath = path
+	t.Cleanup(func() {
+		s.refreshMu.Lock()
+		for s.refreshCurrent != nil {
+			done := s.refreshCurrent.done
+			s.refreshMu.Unlock()
+			<-done
+			s.refreshMu.Lock()
+		}
+		s.refreshMu.Unlock()
+		_ = roots.Close()
+	})
+	return s, rootDir
+}
+
+func TestAdminRootLifecycleAndSettings(t *testing.T) {
+	s, dir := newConfiguredTestServer(t, "node", "1234")
+	login := request(s, "POST", "/api/v1/auth", strings.NewReader(`{"pin":"1234"}`), nil)
+	if login.Code != 200 || len(login.Result().Cookies()) != 1 {
+		t.Fatalf("login: %d", login.Code)
+	}
+	cookie := login.Result().Cookies()[0]
+	second := t.TempDir()
+	writeFile(t, second, "added.mp4", "test")
+	addRoot := func(path string) *httptest.ResponseRecorder {
+		payload, err := json.Marshal(map[string]string{"path": path, "name": "Added"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loopbackRequest(s, "POST", "/api/v1/admin/roots", bytes.NewReader(payload))
+	}
+	for _, forbidden := range []string{filepath.Dir(s.ConfigPath), filepath.Dir(dir), filepath.Join(second, "missing"), filepath.Join(second, "added.mp4")} {
+		if w := addRoot(forbidden); w.Code < 400 || w.Code >= 500 {
+			t.Fatalf("invalid root %s: %d %s", forbidden, w.Code, w.Body.String())
+		}
+	}
+	if err := os.MkdirAll(s.configSnapshot().CacheDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if w := addRoot(s.configSnapshot().CacheDir); w.Code < 400 || w.Code >= 500 {
+		t.Fatalf("private cache root: %d %s", w.Code, w.Body.String())
+	}
+	updated := decodeResponse[config.Config](t, addRoot(second), 201)
+	if len(updated.Roots) != 2 || updated.Roots[1].ID == "" {
+		t.Fatalf("added roots: %+v", updated.Roots)
+	}
+	rootID := updated.Roots[1].ID
+	waitForMovie := func(want bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			snapshot := decodeResponse[library.Snapshot](t, request(s, "GET", "/api/v1/library", nil, cookie), 200)
+			found := false
+			for _, movie := range snapshot.Movies {
+				found = found || movie.RootID == rootID && movie.RelPath == "added.mp4"
+			}
+			if found == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("added movie present: %v, want %v", found, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForMovie(true)
+	stream := "/api/v1/stream/" + rootID + "/added.mp4"
+	if w := request(s, "GET", stream, nil, cookie); w.Code != 200 || w.Body.String() != "test" {
+		t.Fatalf("added root stream: %d %s", w.Code, w.Body.String())
+	}
+	stored, err := config.LoadOrInit(s.ConfigPath)
+	if err != nil || len(stored.Roots) != 2 {
+		t.Fatalf("persisted roots: %+v %v", stored, err)
+	}
+	updated = decodeResponse[config.Config](t, loopbackRequest(s, "DELETE", "/api/v1/admin/roots/"+rootID, nil), 200)
+	if len(updated.Roots) != 1 || request(s, "GET", stream, nil, cookie).Code != 404 {
+		t.Fatal("deleted root is still accessible")
+	}
+	waitForMovie(false)
+	updated = decodeResponse[config.Config](t, loopbackRequest(s, "POST", "/api/v1/admin/settings", strings.NewReader(`{"nodeName":"Renamed","readOnly":true,"pin":"5678"}`)), 200)
+	if updated.NodeName != "Renamed" || !updated.ReadOnly {
+		t.Fatalf("updated settings: %+v", updated)
+	}
+	if w := request(s, "GET", "/api/v1/library", nil, cookie); w.Code != 401 {
+		t.Fatalf("old session after PIN change: %d", w.Code)
+	}
+	if w := request(s, "POST", "/api/v1/auth", strings.NewReader(`{"pin":"5678"}`), nil); w.Code != 200 {
+		t.Fatalf("new PIN login: %d", w.Code)
+	}
+	stored, err = config.LoadOrInit(s.ConfigPath)
+	if err != nil || len(stored.Roots) != 1 || stored.NodeName != "Renamed" || !stored.ReadOnly || stored.PIN != "5678" {
+		t.Fatalf("persisted settings: %+v %v", stored, err)
+	}
+}
+
+func TestPINChangesRevokeSignedMedia(t *testing.T) {
+	s, dir := newConfiguredTestServer(t, "node", "1234")
+	writeFile(t, dir, "movie.mp4", "movie")
+	path := "/api/v1/stream/media/movie.mp4"
+	sign := func() string {
+		return s.signedURL(path, "media", "movie.mp4", time.Now().Add(time.Minute).Unix())
+	}
+	old := sign()
+	if w := request(s, "GET", old, nil, nil); w.Code != 200 {
+		t.Fatalf("initial signed media: %d", w.Code)
+	}
+	if w := loopbackRequest(s, "POST", "/api/v1/admin/settings", strings.NewReader(`{"pin":"5678"}`)); w.Code != 200 {
+		t.Fatalf("change PIN: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(s, "GET", old, nil, nil); w.Code != 401 {
+		t.Fatalf("old signed media after PIN change: %d", w.Code)
+	}
+	current := sign()
+	if w := request(s, "GET", current, nil, nil); w.Code != 200 {
+		t.Fatalf("new signed media: %d", w.Code)
+	}
+	if w := loopbackRequest(s, "POST", "/api/v1/admin/settings", strings.NewReader(`{"clearPin":true}`)); w.Code != 200 {
+		t.Fatalf("clear PIN: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(s, "GET", current, nil, nil); w.Code != 200 || w.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("public media with invalidated signature: %d %v", w.Code, w.Header())
+	}
+	publicSigned := sign()
+	if w := loopbackRequest(s, "POST", "/api/v1/admin/settings", strings.NewReader(`{"pin":"1234"}`)); w.Code != 200 {
+		t.Fatalf("set PIN: %d %s", w.Code, w.Body.String())
+	}
+	for _, endpoint := range []string{old, current, publicSigned} {
+		if w := request(s, "GET", endpoint, nil, nil); w.Code != 401 {
+			t.Fatalf("old signed media after setting PIN: %d", w.Code)
+		}
+	}
+}
+
+func TestDeletePeerRevokesInboundGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured bool
+	}{
+		{"inbound-only", false},
+		{"configured", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newConfiguredTestServer(t, "node", "1234")
+			const peerID = "other"
+			if tc.configured {
+				next := cloneConfig(s.configSnapshot())
+				next.Peers = append(next.Peers, config.PeerConfig{ID: peerID, Name: "Other", BaseURL: "http://192.168.1.50:8080", Token: strings.Repeat("a", 64)})
+				s.mutationMu.Lock()
+				err := s.commitConfig(next, false, false)
+				s.mutationMu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			code := decodeResponse[struct{ Code string }](t, loopbackRequest(s, "POST", "/api/v1/admin/peers/pair-code", nil), 200)
+			body, err := json.Marshal(map[string]string{"code": code.Code, "peerId": peerID, "peerName": "Other"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := decodeResponse[struct{ Token string }](t, request(s, "POST", "/api/v1/peer/pair", bytes.NewReader(body), nil), 200)
+			peerLibrary := func(s *Server, want int) {
+				t.Helper()
+				r := httptest.NewRequest("GET", "http://relay.local/api/v1/peer/library", nil)
+				r.Header.Set("Authorization", "Bearer "+grant.Token)
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, r)
+				if w.Code != want {
+					t.Fatalf("peer library: %d, want %d", w.Code, want)
+				}
+			}
+			peerLibrary(s, 200)
+			endpoint := "/api/v1/admin/peers/" + peerID
+			// Make atomic token replacement fail without touching the configured peer.
+			tokenPath := s.tokenPath()
+			backup := tokenPath + ".backup"
+			if err := os.Rename(tokenPath, backup); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(tokenPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if w := loopbackRequest(s, "DELETE", endpoint, nil); w.Code != 500 || !strings.Contains(w.Body.String(), "save_failed") {
+				t.Fatalf("delete peer with broken token storage: %d %s", w.Code, w.Body.String())
+			}
+			peerLibrary(s, 200)
+			if tc.configured && len(s.configSnapshot().Peers) != 1 {
+				t.Fatal("configured peer removed before its grant was revoked")
+			}
+			if err := os.Remove(tokenPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(backup, tokenPath); err != nil {
+				t.Fatal(err)
+			}
+			if w := loopbackRequest(s, "DELETE", endpoint, nil); w.Code != 200 {
+				t.Fatalf("delete peer: %d %s", w.Code, w.Body.String())
+			}
+			peerLibrary(s, 401)
+			if w := loopbackRequest(s, "DELETE", endpoint, nil); w.Code != 404 {
+				t.Fatalf("delete missing peer: %d", w.Code)
+			}
+			stored, err := config.LoadOrInit(s.ConfigPath)
+			if err != nil || len(stored.Peers) != 0 {
+				t.Fatalf("persisted peer config: %+v %v", stored, err)
+			}
+			restarted := New(stored, s.roots, s.indexer, s.info, testThumb{}, testZip{})
+			restarted.ConfigPath = s.ConfigPath
+			peerLibrary(restarted, 401)
+		})
+	}
+}
+
+const testSRT = "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello, world!\r\n"
+
+func TestSubtitleAndSignedMediaCORS(t *testing.T) {
+	s, dir := newTestServer(t, "1234", false)
+	s.thumbs, s.zips = testThumb{}, testZip{}
+	writeFile(t, dir, "movie.mp4", "movie")
+	writeFile(t, dir, "movie.en.srt", testSRT)
+	writeFile(t, dir, "album/photo.jpg", "photo")
+	if err := os.Symlink(filepath.Join(dir, "movie.en.srt"), filepath.Join(dir, "alias.srt")); err != nil {
+		t.Fatal(err)
+	}
+	login := request(s, "POST", "/api/v1/auth", strings.NewReader(`{"pin":"1234"}`), nil)
+	if login.Code != 200 || len(login.Result().Cookies()) != 1 {
+		t.Fatalf("login: %d", login.Code)
+	}
+	cookie := login.Result().Cookies()[0]
+	for _, tc := range []struct{ op, rel, path string }{
+		{"stream", "movie.mp4", "/api/v1/stream/media/movie.mp4"},
+		{"thumb", "album/photo.jpg", "/api/v1/thumb/media/album/photo.jpg"},
+		{"subtitles", "movie.en.srt", "/api/v1/subtitles/media/movie.en.srt"},
+		{"zip", "album", "/api/v1/zip?root=media&path=album"},
+	} {
+		u, err := url.Parse(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expiry := time.Now().Add(time.Minute).Unix()
+		query := u.Query()
+		query.Set("exp", strconv.FormatInt(expiry, 10))
+		query.Set("t", s.operationSignature(tc.op, "media", tc.rel, expiry))
+		u.RawQuery = query.Encode()
+		signed := u.String()
+		query.Set("t", "invalid")
+		u.RawQuery = query.Encode()
+		for _, variant := range []struct {
+			path   string
+			cookie *http.Cookie
+			code   int
+			cors   bool
+		}{
+			{tc.path, nil, 401, false}, {tc.path, cookie, 200, false},
+			{u.String(), nil, 401, false}, {u.String(), cookie, 200, false},
+			{signed, nil, 200, tc.op != "zip"},
+		} {
+			r := httptest.NewRequest("GET", "http://relay.local"+variant.path, nil)
+			r.Header.Set("Origin", "http://192.168.1.20:8080")
+			if variant.cookie != nil {
+				r.AddCookie(variant.cookie)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			wantOrigin := ""
+			if variant.cors {
+				wantOrigin = "*"
+			}
+			if w.Code != variant.code || w.Header().Get("Access-Control-Allow-Origin") != wantOrigin || w.Header().Get("Access-Control-Allow-Credentials") != "" {
+				t.Fatalf("%s auth variant: status %d, headers %+v", tc.op, w.Code, w.Header())
+			}
+			if tc.op == "subtitles" && w.Code == 200 && (w.Header().Get("Content-Type") != "text/vtt; charset=utf-8" || w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Body.String() != "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello, world!\n") {
+				t.Fatalf("subtitle: %v %q", w.Header(), w.Body.String())
+			}
+		}
+		if tc.op == "subtitles" {
+			if w := request(s, "HEAD", signed, nil, nil); w.Code != 200 || w.Body.Len() != 0 || w.Header().Get("Content-Type") != "text/vtt; charset=utf-8" || w.Header().Get("Access-Control-Allow-Origin") != "*" || w.Header().Get("Access-Control-Allow-Credentials") != "" {
+				t.Fatalf("subtitle HEAD: %d %v %q", w.Code, w.Header(), w.Body.String())
+			}
+			if w := request(s, "GET", strings.Replace(signed, "/subtitles/", "/stream/", 1), nil, nil); w.Code != 401 {
+				t.Fatalf("subtitle token replayed on stream: %d", w.Code)
+			}
+		}
+		if tc.op == "stream" {
+			if w := request(s, "GET", signed+"&download=1", nil, nil); w.Code != 401 {
+				t.Fatalf("stream token replayed on download: %d", w.Code)
+			}
+		}
+	}
+	for _, rel := range []string{"../movie.en.srt", "%2e%2e/movie.en.srt", "alias.srt", "movie.mp4"} {
+		if w := request(s, "GET", "/api/v1/subtitles/media/"+rel, nil, cookie); w.Code < 400 {
+			t.Fatalf("invalid subtitle %s: %d", rel, w.Code)
+		}
+	}
+	open, openDir := newTestServer(t, "", false)
+	open.thumbs, open.zips = testThumb{}, testZip{}
+	writeFile(t, openDir, "movie.mp4", "movie")
+	writeFile(t, openDir, "movie.en.srt", testSRT)
+	writeFile(t, openDir, "album/photo.jpg", "photo")
+	for _, target := range []string{"/api/v1/stream/media/movie.mp4", "/api/v1/stream/media/movie.mp4?download=1", "/api/v1/thumb/media/album/photo.jpg", "/api/v1/subtitles/media/movie.en.srt", "/api/v1/zip?root=media&path=album"} {
+		r := httptest.NewRequest("GET", "http://relay.local"+target, nil)
+		r.Header.Set("Origin", "http://192.168.1.20:8080")
+		w := httptest.NewRecorder()
+		open.ServeHTTP(w, r)
+		if w.Code != 200 || w.Header().Get("Access-Control-Allow-Origin") != "" || w.Header().Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("unsigned open media: %s %d %v", target, w.Code, w.Header())
+		}
+	}
+}
+
+type inProcessPeerTransport struct {
+	peer *Server
+}
+
+func (p *inProcessPeerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if p.peer == nil || r.URL.Host != "192.168.1.50:8080" {
+		return nil, errors.New("peer unavailable")
+	}
+	r = r.Clone(r.Context())
+	r.RemoteAddr = "192.168.1.10:12345"
+	w := httptest.NewRecorder()
+	p.peer.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+func TestFederatedLibraryAndMedia(t *testing.T) {
+	local, localDir := newConfiguredTestServer(t, "local", "")
+	remote, remoteDir := newConfiguredTestServer(t, "remote", "1234")
+	writeFile(t, localDir, "movie.mp4", "local movie")
+	writeFile(t, remoteDir, "movie.mp4", "remote movie")
+	writeFile(t, remoteDir, "movie.en.srt", testSRT)
+	writeFile(t, remoteDir, "album/photo.jpg", "photo")
+	writeFile(t, remoteDir, "Series/Season 1/S01E01.mp4", "episode")
+	for _, s := range []*Server{local, remote} {
+		if _, err := s.indexer.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transport := &inProcessPeerTransport{peer: remote}
+	local.PeerClient = &http.Client{Transport: transport}
+	code := decodeResponse[struct {
+		Code      string    `json:"code"`
+		ExpiresAt time.Time `json:"expiresAt"`
+	}](t, loopbackRequest(remote, "POST", "/api/v1/admin/peers/pair-code", nil), 200)
+	if len(code.Code) != 6 || time.Until(code.ExpiresAt) < 4*time.Minute || time.Until(code.ExpiresAt) > 5*time.Minute {
+		t.Fatalf("pairing code expiry or format invalid")
+	}
+	const baseURL = "http://192.168.1.50:8080"
+	pair := func() *httptest.ResponseRecorder {
+		payload, err := json.Marshal(map[string]string{"baseUrl": baseURL, "code": code.Code})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loopbackRequest(local, "POST", "/api/v1/admin/peers/pair", bytes.NewReader(payload))
+	}
+	if w := pair(); w.Code != 201 {
+		t.Fatalf("pairing: %d %s", w.Code, w.Body.String())
+	}
+	replay, err := json.Marshal(map[string]string{"code": code.Code, "peerId": "another", "peerName": "Another"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := request(remote, "POST", "/api/v1/peer/pair", bytes.NewReader(replay), nil); w.Code < 400 {
+		t.Fatalf("pairing code reused: %d", w.Code)
+	}
+	stored, err := config.LoadOrInit(local.ConfigPath)
+	if err != nil || len(stored.Peers) != 1 || stored.Peers[0].ID != "remote" || stored.Peers[0].Token == "" {
+		t.Fatalf("peer persistence invalid: %v", err)
+	}
+	peerLibrary := func(s *Server, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", baseURL+"/api/v1/peer/library", nil)
+		r.RemoteAddr = "192.168.1.10:12345"
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	if w := peerLibrary(remote, "invalid"); w.Code != 401 {
+		t.Fatalf("invalid bearer token: %d", w.Code)
+	}
+	if w := peerLibrary(remote, stored.Peers[0].Token); w.Code != 200 {
+		t.Fatalf("valid bearer token: %d", w.Code)
+	}
+	snapshot := decodeResponse[library.Snapshot](t, request(local, "GET", "/api/v1/library", nil, nil), 200)
+	if len(snapshot.Movies) != 2 || len(snapshot.Shows) != 1 || len(snapshot.PhotoAlbums) != 1 || len(snapshot.Nodes) != 2 {
+		t.Fatalf("merged library: movies=%d shows=%d albums=%d nodes=%+v", len(snapshot.Movies), len(snapshot.Shows), len(snapshot.PhotoAlbums), snapshot.Nodes)
+	}
+	var movie library.MediaItem
+	for _, item := range snapshot.Movies {
+		if item.NodeID == "remote" {
+			movie = item
+		} else if item.NodeID != "local" || !strings.HasPrefix(item.StreamURL, "/api/v1/") {
+			t.Fatalf("local movie identity or URL invalid")
+		}
+	}
+	if movie.NodeName != "remote" || len(movie.Subtitles) != 1 || snapshot.Shows[0].NodeID != "remote" || snapshot.PhotoAlbums[0].NodeID != "remote" {
+		t.Fatal("remote media identity or subtitle missing")
+	}
+	for _, node := range snapshot.Nodes {
+		if !node.Online || node.Local != (node.ID == "local") || (node.ID == "remote" && node.BaseURL != baseURL) {
+			t.Fatalf("online node state: %+v", node)
+		}
+	}
+	checkAdminPeerStatus := func(online bool) {
+		t.Helper()
+		w := loopbackRequest(local, "GET", "/api/v1/admin/config", nil)
+		if strings.Contains(w.Body.String(), stored.Peers[0].Token) {
+			t.Fatal("peer credential exposed in admin config")
+		}
+		admin := decodeResponse[struct {
+			Peers []library.Node `json:"peers"`
+		}](t, w, 200)
+		if len(admin.Peers) != 1 || admin.Peers[0].ID != "remote" || admin.Peers[0].Online != online {
+			t.Fatalf("admin peer status: %+v", admin.Peers)
+		}
+	}
+	checkAdminPeerStatus(true)
+	for _, tc := range []struct {
+		endpoint, body string
+		cors           bool
+	}{
+		{movie.StreamURL, "remote movie", true}, {movie.ExternalStreamURL, "remote movie", true},
+		{movie.DownloadURL, "remote movie", true}, {movie.ThumbURL, "\xff\xd8\xff\xd9", true},
+		{movie.Subtitles[0].URL, "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello, world!\n", true},
+		{snapshot.PhotoAlbums[0].ZipURL, "album", false},
+		{snapshot.PhotoAlbums[0].CoverThumbURL, "\xff\xd8\xff\xd9", true},
+		{snapshot.Shows[0].ThumbURL, "\xff\xd8\xff\xd9", true},
+	} {
+		u, err := url.Parse(tc.endpoint)
+		if err != nil || !strings.HasPrefix(tc.endpoint, baseURL+"/api/v1/") || u.Query().Get("t") == "" || u.Query().Get("exp") == "" {
+			t.Fatal("remote media URL is unsigned or has wrong origin")
+		}
+		r, err := http.NewRequest("GET", tc.endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Origin", "http://192.168.1.10:8080")
+		resp, err := local.PeerClient.Do(r)
+		if err != nil {
+			t.Fatalf("remote %s: %v", u.Path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || string(body) != tc.body || (resp.Header.Get("Access-Control-Allow-Origin") == "*") != tc.cors || resp.Header.Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("remote %s: %d %v %q (%v)", u.Path, resp.StatusCode, resp.Header, body, err)
+		}
+	}
+	if w := loopbackRequest(remote, "POST", "/api/v1/admin/settings", strings.NewReader(`{"clearPin":true}`)); w.Code != 200 {
+		t.Fatalf("clear remote PIN: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(remote, "POST", "/api/v1/library/refresh", nil, nil); w.Code != 200 {
+		t.Fatalf("refresh after clearing PIN: %d %s", w.Code, w.Body.String())
+	}
+	unsignedHost := decodeResponse[library.Snapshot](t, peerLibrary(remote, stored.Peers[0].Token), 200)
+	if len(unsignedHost.Movies) != 1 || len(unsignedHost.Movies[0].Subtitles) != 1 || len(unsignedHost.PhotoAlbums) != 1 || len(unsignedHost.Shows) != 1 {
+		t.Fatal("open peer snapshot missing media")
+	}
+	openMovie := unsignedHost.Movies[0]
+	for _, endpoint := range []string{openMovie.StreamURL, openMovie.ExternalStreamURL, openMovie.DownloadURL, openMovie.ThumbURL, openMovie.Subtitles[0].URL, unsignedHost.PhotoAlbums[0].ZipURL, unsignedHost.PhotoAlbums[0].CoverThumbURL, unsignedHost.Shows[0].ThumbURL} {
+		u, err := url.Parse(endpoint)
+		if err != nil || u.Query().Get("t") == "" || u.Query().Get("exp") == "" {
+			t.Fatal("open peer issued unsigned media URL")
+		}
+	}
+	transport.peer = nil
+	snapshot = decodeResponse[library.Snapshot](t, request(local, "GET", "/api/v1/library", nil, nil), 200)
+	if len(snapshot.Movies) != 1 || len(snapshot.Nodes) != 2 {
+		t.Fatalf("offline library: %d movies, %+v nodes", len(snapshot.Movies), snapshot.Nodes)
+	}
+	for _, node := range snapshot.Nodes {
+		if node.Online != node.Local {
+			t.Fatalf("offline node state: %+v", node)
+		}
+	}
+	checkAdminPeerStatus(false)
+	// Reopening the server with the same configuration must retain the inbound peer grant.
+	remoteConfig := remote.configSnapshot()
+	restarted := New(&remoteConfig, remote.roots, remote.indexer, remote.info, testThumb{}, testZip{})
+	restarted.ConfigPath = remote.ConfigPath
+	if w := peerLibrary(restarted, stored.Peers[0].Token); w.Code != 200 {
+		t.Fatalf("persisted inbound peer grant: %d", w.Code)
+	}
+	if w := loopbackRequest(local, "DELETE", "/api/v1/admin/peers/remote", nil); w.Code != 200 {
+		t.Fatalf("unpair: %d %s", w.Code, w.Body.String())
+	}
+	stored, err = config.LoadOrInit(local.ConfigPath)
+	if err != nil || len(stored.Peers) != 0 {
+		t.Fatalf("unpair persistence: %v", err)
+	}
+}

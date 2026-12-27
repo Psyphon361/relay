@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,6 +37,7 @@ type options struct {
 	config    string
 	cacheDir  string
 	noMDNS    bool
+	noOpen    bool
 	explicit  map[string]bool
 }
 
@@ -42,7 +45,7 @@ func parseFlags(args []string, output io.Writer) (options, error) {
 	var opts options
 	flags := flag.NewFlagSet("relay", flag.ContinueOnError)
 	flags.SetOutput(output)
-	flags.Func("dir", "directory to share (repeatable, defaults to current directory)", func(path string) error {
+	flags.Func("dir", "directory to share (repeatable)", func(path string) error {
 		if path == "" {
 			return errors.New("directory cannot be empty")
 		}
@@ -58,6 +61,7 @@ func parseFlags(args []string, output io.Writer) (options, error) {
 	flags.StringVar(&opts.config, "config", "", "configuration file (defaults to user configuration directory)")
 	flags.StringVar(&opts.cacheDir, "cache-dir", "", "thumbnail cache (defaults to user cache directory)")
 	flags.BoolVar(&opts.noMDNS, "no-mdns", false, "disable mDNS advertisement")
+	flags.BoolVar(&opts.noOpen, "no-open", false, "disable opening the local URL in a browser")
 	if err := flags.Parse(args); err != nil {
 		return opts, err
 	}
@@ -133,16 +137,23 @@ func addRoot(roots, previous []config.RootConfig, path string) ([]config.RootCon
 	return append(roots, root), len(roots), nil
 }
 
-func loadConfig(opts options) (*config.Config, error) {
-	path := opts.config
+func resolveConfigPath(path string) (string, error) {
 	if path == "" {
 		var err error
 		path, err = config.DefaultConfigPath()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 	}
-	_, err := os.Stat(path)
+	return filepath.Abs(path)
+}
+
+func loadConfig(opts options) (*config.Config, error) {
+	path, err := resolveConfigPath(opts.config)
+	if err != nil {
+		return nil, err
+	}
+	_, err = os.Stat(path)
 	fresh := errors.Is(err, os.ErrNotExist)
 	cfg, err := config.LoadOrInit(path)
 	if err != nil {
@@ -174,13 +185,9 @@ func loadConfig(opts options) (*config.Config, error) {
 		return nil, errors.New("configured port must be between 1 and 65535")
 	}
 	previous := cfg.Roots
-	dirs := opts.dirs
-	if len(dirs) == 0 && len(previous) == 0 {
-		dirs = []string{"."}
-	}
-	if len(dirs) > 0 {
+	if len(opts.dirs) > 0 {
 		cfg.Roots = nil
-		for _, dir := range dirs {
+		for _, dir := range opts.dirs {
 			cfg.Roots, _, err = addRoot(cfg.Roots, previous, dir)
 			if err != nil {
 				return nil, fmt.Errorf("share directory %q: %w", dir, err)
@@ -226,6 +233,11 @@ func loadConfig(opts options) (*config.Config, error) {
 }
 
 func run(ctx context.Context, opts options, output io.Writer, ready func(string)) error {
+	path, err := resolveConfigPath(opts.config)
+	if err != nil {
+		return err
+	}
+	opts.config = path
 	cfg, err := loadConfig(opts)
 	if err != nil {
 		return err
@@ -239,7 +251,8 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	if _, err := indexer.Refresh(ctx); err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(cfg.Port)))
+	requestedPort := cfg.Port
+	listener, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(requestedPort)))
 	if err != nil {
 		return err
 	}
@@ -263,13 +276,19 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	}
 	app := server.New(cfg, roots, indexer, server.InfoProvider{URLs: urls, MDNSURL: mdnsURL},
 		&thumbs.Generator{CacheDir: cfg.CacheDir}, archive.Streamer{})
+	app.ConfigPath = path
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
-	printBanner(output, cfg, "http://localhost:"+strconv.Itoa(cfg.Port), urls, mdnsURL)
+	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)
+	printBanner(output, cfg, browserURL, urls, mdnsURL)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- httpServer.Serve(listener) }()
 	if ready != nil {
 		ready(localURL)
+	} else if !opts.noOpen && requestedPort != 0 {
+		if err := openBrowser(browserURL); err != nil {
+			fmt.Fprintf(output, "Warning: open browser: %v\n", err)
+		}
 	}
 	select {
 	case err := <-serveDone:
@@ -286,6 +305,23 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	if err := <-serveDone; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	return nil
+}
+
+func openBrowser(url string) error {
+	var command *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		command = exec.Command("open", url)
+	case "windows":
+		command = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	default:
+		command = exec.Command("xdg-open", url)
+	}
+	if err := command.Start(); err != nil {
+		return err
+	}
+	go func() { _ = command.Wait() }()
 	return nil
 }
 
