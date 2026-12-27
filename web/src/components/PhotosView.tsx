@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronLeft,
   ChevronRight,
@@ -241,85 +242,88 @@ export function PhotosView({
       </section>
 
       {/* Fullscreen Lightbox */}
-      {activePhoto && lightboxIndex !== null && (
-        <div
-          className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-2xl animate-fade-in"
-          role="dialog"
-          aria-modal="true"
-          aria-label={activePhoto.name}
-        >
-          {/* Top bar */}
-          <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] px-4 py-3 sm:px-6">
-            <div className="min-w-0">
-              <p className="truncate text-sm font-medium text-zinc-100">
-                {activePhoto.name}
-              </p>
-              <p className="font-mono text-[11px] text-zinc-500">
-                {lightboxIndex + 1} / {filteredPhotos.length} ·{' '}
-                {formatBytes(activePhoto.size)}
-                {activePhoto.album ? ` · ${activePhoto.album}` : ''}
-              </p>
-            </div>
+      {activePhoto &&
+        lightboxIndex !== null &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-2xl animate-fade-in"
+            role="dialog"
+            aria-modal="true"
+            aria-label={activePhoto.name}
+          >
+            {/* Top bar */}
+            <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] px-4 py-3 sm:px-6">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium text-zinc-100">
+                  {activePhoto.name}
+                </p>
+                <p className="font-mono text-[11px] text-zinc-500">
+                  {lightboxIndex + 1} / {filteredPhotos.length} ·{' '}
+                  {formatBytes(activePhoto.size)}
+                  {activePhoto.album ? ` · ${activePhoto.album}` : ''}
+                </p>
+              </div>
 
-            <div className="flex items-center gap-2">
-              <a
-                href={activePhoto.downloadUrl}
-                download={activePhoto.name}
-                className="flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.16]"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Download</span>
-              </a>
-              <button
-                type="button"
-                onClick={() => setLightboxIndex(null)}
-                aria-label="Close lightbox"
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.06] text-zinc-200 transition-colors hover:bg-white/[0.15] hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* Image area */}
-          <div className="relative flex flex-1 items-center justify-center overflow-hidden p-4 sm:p-8">
-            <img
-              key={activePhoto.id}
-              src={activePhoto.streamUrl}
-              alt={activePhoto.name}
-              className="max-h-full max-w-full rounded-lg object-contain shadow-2xl select-none"
-            />
-
-            {filteredPhotos.length > 1 && (
-              <>
+              <div className="flex items-center gap-2">
+                <a
+                  href={activePhoto.downloadUrl}
+                  download={activePhoto.name}
+                  className="flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.16]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Download</span>
+                </a>
                 <button
                   type="button"
-                  onClick={() =>
-                    setLightboxIndex(
-                      (lightboxIndex - 1 + filteredPhotos.length) %
-                        filteredPhotos.length,
-                    )
-                  }
-                  aria-label="Previous photo"
-                  className="absolute top-1/2 left-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:left-6"
+                  onClick={() => setLightboxIndex(null)}
+                  aria-label="Close lightbox"
+                  className="flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.06] text-zinc-200 transition-colors hover:bg-white/[0.15] hover:text-white"
                 >
-                  <ChevronLeft className="h-5 w-5" />
+                  <X className="h-4 w-4" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setLightboxIndex((lightboxIndex + 1) % filteredPhotos.length)
-                  }
-                  aria-label="Next photo"
-                  className="absolute top-1/2 right-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-6"
-                >
-                  <ChevronRight className="h-5 w-5" />
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
+              </div>
+            </div>
+
+            {/* Image area */}
+            <div className="relative flex flex-1 items-center justify-center overflow-hidden p-4 sm:p-8">
+              <img
+                key={activePhoto.id}
+                src={activePhoto.streamUrl}
+                alt={activePhoto.name}
+                className="max-h-full max-w-full rounded-lg object-contain shadow-2xl select-none"
+              />
+
+              {filteredPhotos.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLightboxIndex(
+                        (lightboxIndex - 1 + filteredPhotos.length) %
+                          filteredPhotos.length,
+                      )
+                    }
+                    aria-label="Previous photo"
+                    className="absolute top-1/2 left-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:left-6"
+                  >
+                    <ChevronLeft className="h-5 w-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLightboxIndex((lightboxIndex + 1) % filteredPhotos.length)
+                    }
+                    aria-label="Next photo"
+                    className="absolute top-1/2 right-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-6"
+                  >
+                    <ChevronRight className="h-5 w-5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
