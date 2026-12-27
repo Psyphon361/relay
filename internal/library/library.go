@@ -30,24 +30,33 @@ type Snapshot struct {
 }
 
 type MediaItem struct {
-	ID                string    `json:"id"`
-	NodeID            string    `json:"nodeId"`
-	RootID            string    `json:"rootId"`
-	RelPath           string    `json:"relPath"`
-	Album             string    `json:"album,omitempty"`
-	Name              string    `json:"name"`
-	Title             string    `json:"title"`
-	Kind              string    `json:"kind"`
-	Ext               string    `json:"ext"`
-	Mime              string    `json:"mime"`
-	Size              int64     `json:"size"`
-	ModTime           time.Time `json:"modTime"`
-	Season            int       `json:"season,omitempty"`
-	Episode           int       `json:"episode,omitempty"`
-	StreamURL         string    `json:"streamUrl"`
-	DownloadURL       string    `json:"downloadUrl"`
-	ThumbURL          string    `json:"thumbUrl"`
-	ExternalStreamURL string    `json:"externalStreamUrl,omitempty"`
+	ID                string          `json:"id"`
+	NodeID            string          `json:"nodeId"`
+	RootID            string          `json:"rootId"`
+	RelPath           string          `json:"relPath"`
+	Album             string          `json:"album,omitempty"`
+	Name              string          `json:"name"`
+	Title             string          `json:"title"`
+	Kind              string          `json:"kind"`
+	Ext               string          `json:"ext"`
+	Mime              string          `json:"mime"`
+	Size              int64           `json:"size"`
+	ModTime           time.Time       `json:"modTime"`
+	Season            int             `json:"season,omitempty"`
+	Episode           int             `json:"episode,omitempty"`
+	StreamURL         string          `json:"streamUrl"`
+	DownloadURL       string          `json:"downloadUrl"`
+	ThumbURL          string          `json:"thumbUrl"`
+	ExternalStreamURL string          `json:"externalStreamUrl,omitempty"`
+	Subtitles         []SubtitleTrack `json:"subtitles,omitempty"`
+}
+
+type SubtitleTrack struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Lang    string `json:"lang,omitempty"`
+	RelPath string `json:"relPath"`
+	URL     string `json:"url"`
 }
 
 type Show struct {
@@ -158,6 +167,7 @@ func (i *Indexer) scan(ctx context.Context) (*Snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
+		var videos, sidecars []MediaItem
 		err = fs.WalkDir(root.FS(), ".", func(rel string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -188,24 +198,7 @@ func (i *Indexer) scan(ctx context.Context) (*Snapshot, error) {
 			item := i.media(rootConfig.ID, rel, info)
 			switch item.Kind {
 			case "video":
-				showPath, season, episode, ok := episodeLocation(rel, item.Title)
-				if !ok {
-					snapshot.Movies = append(snapshot.Movies, item)
-					return nil
-				}
-				item.Season, item.Episode = season, episode
-				id := i.identity(rootConfig.ID, showPath)
-				group := shows[id]
-				if group == nil {
-					group = &showGroup{
-						show: Show{ID: id, NodeID: i.nodeID, RootID: rootConfig.ID,
-							RelPath: showPath, Title: folderTitle(rootConfig, showPath)},
-						seasons: make(map[int][]MediaItem),
-					}
-					shows[id] = group
-				}
-				group.seasons[season] = append(group.seasons[season], item)
-				group.show.EpisodeCount++
+				videos = append(videos, item)
 			case "photo":
 				item.Album = parentPath(rel)
 				snapshot.Photos = append(snapshot.Photos, item)
@@ -220,12 +213,44 @@ func (i *Indexer) scan(ctx context.Context) (*Snapshot, error) {
 				}
 				album.Count++
 			default:
-				snapshot.Other = append(snapshot.Other, item)
+				if item.Ext == ".srt" || item.Ext == ".vtt" {
+					sidecars = append(sidecars, item)
+				} else {
+					snapshot.Other = append(snapshot.Other, item)
+				}
 			}
 			return nil
 		})
 		if err != nil {
 			return nil, fmt.Errorf("scan root %q: %w", rootConfig.ID, err)
+		}
+		unmatched, err := matchSubtitles(ctx, videos, sidecars)
+		if err != nil {
+			return nil, err
+		}
+		snapshot.Other = append(snapshot.Other, unmatched...)
+		for _, item := range videos {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			showPath, season, episode, ok := episodeLocation(item.RelPath, item.Title)
+			if !ok {
+				snapshot.Movies = append(snapshot.Movies, item)
+				continue
+			}
+			item.Season, item.Episode = season, episode
+			id := i.identity(rootConfig.ID, showPath)
+			group := shows[id]
+			if group == nil {
+				group = &showGroup{
+					show: Show{ID: id, NodeID: i.nodeID, RootID: rootConfig.ID,
+						RelPath: showPath, Title: folderTitle(rootConfig, showPath)},
+					seasons: make(map[int][]MediaItem),
+				}
+				shows[id] = group
+			}
+			group.seasons[season] = append(group.seasons[season], item)
+			group.show.EpisodeCount++
 		}
 	}
 	for _, group := range shows {
@@ -267,6 +292,117 @@ func (i *Indexer) scan(ctx context.Context) (*Snapshot, error) {
 	}
 	snapshot.ScannedAt = time.Now().UTC()
 	return snapshot, nil
+}
+
+// Match against complete relative basenames, including the directory, and
+// remove suffix components one at a time to prioritize the longest match.
+func matchSubtitles(ctx context.Context, videos, sidecars []MediaItem) ([]MediaItem, error) {
+	if len(sidecars) == 0 {
+		return nil, ctx.Err()
+	}
+	videoBases := make(map[string][]int)
+	for index, video := range videos {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		base := strings.TrimSuffix(video.RelPath, path.Ext(video.RelPath))
+		videoBases[base] = append(videoBases[base], index)
+	}
+	var unmatched []MediaItem
+	for _, sidecar := range sidecars {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		stem := strings.TrimSuffix(sidecar.RelPath, path.Ext(sidecar.RelPath))
+		base := stem
+		for len(videoBases[base]) == 0 {
+			dot := strings.LastIndex(base, ".")
+			if dot <= strings.LastIndex(base, "/") {
+				break
+			}
+			base = base[:dot]
+		}
+		indices := videoBases[base]
+		if len(indices) == 0 {
+			unmatched = append(unmatched, sidecar)
+			continue
+		}
+		label, lang := subtitleLabel(strings.TrimPrefix(stem[len(base):], "."))
+		track := SubtitleTrack{
+			ID: sidecar.ID, Label: label, Lang: lang, RelPath: sidecar.RelPath,
+			URL: "/api/v1/subtitles/" + mediaPathSuffix(sidecar.RootID, sidecar.RelPath),
+		}
+		for _, index := range indices {
+			videos[index].Subtitles = append(videos[index].Subtitles, track)
+		}
+	}
+	for index := range videos {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tracks := videos[index].Subtitles
+		if len(tracks) < 2 {
+			continue
+		}
+		sort.Slice(tracks, func(a, b int) bool {
+			leftDefault := tracks[a].Label == "Default"
+			rightDefault := tracks[b].Label == "Default"
+			if leftDefault != rightDefault {
+				return leftDefault
+			}
+			return tracks[a].RelPath < tracks[b].RelPath
+		})
+	}
+	return unmatched, nil
+}
+
+func subtitleLabel(suffix string) (label, lang string) {
+	if suffix == "" {
+		return "Default", ""
+	}
+	parts := strings.FieldsFunc(suffix, func(r rune) bool {
+		return r == '.' || r == '_' || r == '-'
+	})
+	if len(parts) == 0 {
+		return suffix, ""
+	}
+	first := strings.ToLower(parts[0])
+	lang = subtitleLanguage(first)
+	if lang != "" && len(parts) > 1 {
+		return parts[0] + " (" + strings.Join(parts[1:], " ") + ")", lang
+	}
+	return strings.Join(parts, " "), lang
+}
+
+var subtitleLanguageNames = map[string]string{
+	"arabic": "ar", "bengali": "bn", "chinese": "zh", "czech": "cs",
+	"danish": "da", "dutch": "nl", "english": "en", "finnish": "fi",
+	"french": "fr", "german": "de", "greek": "el", "hebrew": "he",
+	"hindi": "hi", "hungarian": "hu", "indonesian": "id", "italian": "it",
+	"japanese": "ja", "kannada": "kn", "korean": "ko", "malay": "ms",
+	"malayalam": "ml", "marathi": "mr", "norwegian": "no", "persian": "fa",
+	"polish": "pl", "portuguese": "pt", "romanian": "ro", "russian": "ru",
+	"spanish": "es", "swedish": "sv", "tamil": "ta", "telugu": "te",
+	"thai": "th", "turkish": "tr", "ukrainian": "uk", "urdu": "ur",
+	"vietnamese": "vi",
+}
+
+// ISO 639-1 codes and commonly used ISO 639-2 codes (including bibliographic
+// aliases) are recognized without accepting arbitrary two- or three-letter
+// suffixes.
+const subtitleLanguageCodes = " aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it iu ja jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu " +
+	"aar abk ace ach ada afr alb amh ara arg arm asm aze bak bal bam baq bel ben bod bos bre bul bur cat ces chi cym cze dan deu div dut dzo ell eng epo est eus fas fij fil fin fra fre fry geo ger gle glg gre grn guj hat hau heb hin hrv hun hye ice ind isl ita jav jpn kal kan kat kaz khm kin kir kor kur lao lat lav lit ltz mac mal mao mar may mkd mlg mlt mon mri msa mya nep nld nno nob nor ori pan per pol por pus ron rum rus san sin slk slo slv som spa sqi srp swa swe tam tel tgk tgl tha tib tir tur uig ukr urd uzb vie wel yid zul zho "
+
+func subtitleLanguage(code string) string {
+	if lang := subtitleLanguageNames[code]; lang != "" {
+		return lang
+	}
+	if len(code) == 2 || len(code) == 3 {
+		if strings.Contains(subtitleLanguageCodes, " "+code+" ") {
+			return code
+		}
+	}
+	return ""
 }
 
 func (i *Indexer) identity(rootID, rel string) string {
@@ -319,11 +455,7 @@ func (i *Indexer) media(rootID, rel string, info fs.FileInfo) MediaItem {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	segments := strings.Split(rel, "/")
-	for position, segment := range segments {
-		segments[position] = url.PathEscape(segment)
-	}
-	suffix := url.PathEscape(rootID) + "/" + strings.Join(segments, "/")
+	suffix := mediaPathSuffix(rootID, rel)
 	stream := "/api/v1/stream/" + suffix
 	item := MediaItem{
 		ID: i.identity(rootID, rel), NodeID: i.nodeID, RootID: rootID,
@@ -335,6 +467,14 @@ func (i *Indexer) media(rootID, rel string, info fs.FileInfo) MediaItem {
 		item.ExternalStreamURL = stream
 	}
 	return item
+}
+
+func mediaPathSuffix(rootID, rel string) string {
+	segments := strings.Split(rel, "/")
+	for position, segment := range segments {
+		segments[position] = url.PathEscape(segment)
+	}
+	return url.PathEscape(rootID) + "/" + strings.Join(segments, "/")
 }
 
 var (

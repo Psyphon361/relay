@@ -172,6 +172,108 @@ func TestRefreshPreservesSnapshots(t *testing.T) {
 	}
 }
 
+func TestSubtitleSidecars(t *testing.T) {
+	index, _, dir := fixture(t, "",
+		"Films & TV/Film #1.MP4",
+		"Films & TV/Film #1.SRT",
+		"Films & TV/Film #1.English.vtt",
+		"Films & TV/Film #1.en.srt",
+		"Films & TV/Film #1.eng.VTT",
+		"Films & TV/Film #1.en.forced.srt",
+		"Films & TV/Film #1.zzz.srt",
+		"Films & TV/Film #1.commentary_track.srt",
+		"Films & TV/Film #1.extended.mkv",
+		"Films & TV/Film #1.extended.en.srt",
+		"Films & TV/Film #10.srt",
+		"Show/Season 1/Show S01E01.mp4",
+		"Show/Season 1/Show S01E01.fr.vtt",
+		"Show/Season 1/Show S01E02.mp4",
+		"Show/Season 2/Show S01E02.srt",
+		"orphan.srt",
+		"poster.jpg",
+	)
+	first, err := index.Refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Movies) != 2 || len(first.Shows) != 1 || len(first.Other) != 3 {
+		t.Fatalf("unexpected classification: %#v", first)
+	}
+	movie := first.Movies[0]
+	type trackDetails struct {
+		file, label, lang string
+	}
+	want := []trackDetails{
+		{"Film #1.SRT", "Default", ""},
+		{"Film #1.English.vtt", "English", "en"},
+		{"Film #1.commentary_track.srt", "commentary track", ""},
+		{"Film #1.en.forced.srt", "en (forced)", "en"},
+		{"Film #1.en.srt", "en", "en"},
+		{"Film #1.eng.VTT", "eng", "eng"},
+		{"Film #1.zzz.srt", "zzz", ""},
+	}
+	if len(movie.Subtitles) != len(want) {
+		t.Fatalf("subtitle tracks = %#v", movie.Subtitles)
+	}
+	for n, expected := range want {
+		track := movie.Subtitles[n]
+		rel := "Films & TV/" + expected.file
+		url := "/api/v1/subtitles/media/Films%20&%20TV/" + strings.ReplaceAll(strings.ReplaceAll(expected.file, " ", "%20"), "#", "%23")
+		if track.RelPath != rel || track.ID != "node-id:media:"+rel || track.URL != url ||
+			track.Label != expected.label || track.Lang != expected.lang {
+			t.Errorf("subtitle %d = %#v, expected %v", n, track, expected)
+		}
+	}
+	if tracks := first.Movies[1].Subtitles; len(tracks) != 1 || tracks[0].RelPath != "Films & TV/Film #1.extended.en.srt" {
+		t.Fatalf("longest video basename did not match: %#v", tracks)
+	}
+	episodes := first.Shows[0].Seasons[0].Episodes
+	if len(episodes) != 2 || len(episodes[0].Subtitles) != 1 || episodes[0].Subtitles[0].Lang != "fr" ||
+		len(episodes[1].Subtitles) != 0 {
+		t.Fatalf("unexpected episode tracks: %#v", episodes)
+	}
+	var others []string
+	for _, item := range first.Other {
+		others = append(others, item.RelPath)
+	}
+	if expected := []string{"Films & TV/Film #10.srt", "Show/Season 2/Show S01E02.srt", "orphan.srt"}; !reflect.DeepEqual(others, expected) {
+		t.Fatalf("other paths = %v, want %v", others, expected)
+	}
+	data, err := json.Marshal(movie.Subtitles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]string
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fields, map[string]string{
+		"id": movie.Subtitles[0].ID, "label": "Default", "relPath": movie.Subtitles[0].RelPath,
+		"url": movie.Subtitles[0].URL,
+	}) {
+		t.Fatalf("unexpected subtitle JSON: %s", data)
+	}
+	data, err = json.Marshal(first.Photos[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"subtitles"`) {
+		t.Fatalf("empty subtitle list was serialized: %s", data)
+	}
+
+	if err := os.Remove(filepath.Join(dir, filepath.FromSlash("Films & TV/Film #1.SRT"))); err != nil {
+		t.Fatal(err)
+	}
+	second, err := index.Refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Movies[0].Subtitles) != len(want) || len(second.Movies[0].Subtitles) != len(want)-1 ||
+		first.Movies[0].Subtitles[0].Label != "Default" {
+		t.Fatal("refresh mutated previously published subtitle tracks")
+	}
+}
+
 // A gated context pauses the scanner at the second context check, after it has
 // published its in-flight refresh. A waiter context signals when it starts waiting.
 type gatedContext struct {
