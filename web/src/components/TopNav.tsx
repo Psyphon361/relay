@@ -4,6 +4,7 @@ import {
   Lock,
   RefreshCw,
   Search,
+  Settings,
   Share2,
   Tv,
   Upload,
@@ -18,6 +19,7 @@ interface TopNavProps {
   onRefresh: () => void;
   isRefreshing: boolean;
   onOpenShare: () => void;
+  onOpenSettings: () => void;
   onLogout?: () => void;
   counts: {
     movies: number;
@@ -34,6 +36,7 @@ export function TopNav({
   onRefresh,
   isRefreshing,
   onOpenShare,
+  onOpenSettings,
   onLogout,
   counts,
 }: TopNavProps) {
@@ -62,7 +65,7 @@ export function TopNav({
             <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-gradient-to-b from-white/[0.12] to-white/[0.03] shadow-[inset_0_1px_0_rgba(255,255,255,0.18)]">
               <span className="h-2.5 w-2.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.85)] transition-transform duration-200 group-hover:scale-110" />
             </span>
-            <span className="text-[15px] font-semibold tracking-tight text-zinc-100">
+            <span className="text-[15px] font-semibold tracking-tight text-zinc-100 max-[359px]:sr-only">
               Relay
             </span>
           </button>
@@ -117,7 +120,7 @@ export function TopNav({
         </nav>
 
         {/* Actions */}
-        <div className="flex items-center gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           <button
             type="button"
             onClick={onOpenSearch}
@@ -153,6 +156,18 @@ export function TopNav({
             <Share2 className="h-3.5 w-3.5" strokeWidth={1.9} />
             <span className="hidden sm:inline">Share</span>
           </button>
+
+          {info.isLocalHost === true && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title="Settings"
+              aria-label="Settings"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-400 transition-colors hover:border-white/[0.16] hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              <Settings className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+          )}
 
           {info.authRequired && onLogout && (
             <button

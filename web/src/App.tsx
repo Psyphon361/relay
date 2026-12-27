@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, FolderPlus, Loader2 } from 'lucide-react';
 import {
   ApiError,
   fetchInfo,
@@ -13,6 +13,7 @@ import type {
   InfoResponse,
   LibraryResponse,
   MediaItem,
+  NodeSummary,
   PlaybackProgress,
   Show,
   TabId,
@@ -22,6 +23,7 @@ import { MoviesView } from './components/MoviesView.tsx';
 import { PhotosView } from './components/PhotosView.tsx';
 import { PinScreen } from './components/PinScreen.tsx';
 import { SearchModal } from './components/SearchModal.tsx';
+import { SettingsModal } from './components/SettingsModal.tsx';
 import { ShareModal } from './components/ShareModal.tsx';
 import { ShowsView } from './components/ShowsView.tsx';
 import { TopNav } from './components/TopNav.tsx';
@@ -40,12 +42,15 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<TabId>('movies');
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [deviceFilter, setDeviceFilter] = useState('');
+  const libraryRequest = useRef(0);
 
   const [playingItem, setPlayingItem] = useState<MediaItem | null>(null);
   const [selectedShowId, setSelectedShowId] = useState<string | null>(null);
   const [pendingPhotoId, setPendingPhotoId] = useState<string | null>(null);
   const [showShare, setShowShare] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'folders' | 'general' | 'devices' | null>(null);
 
   const [progressMap, setProgressMap] = useState<Record<string, PlaybackProgress>>(() =>
     getAllProgress(),
@@ -63,31 +68,56 @@ export default function App() {
     setProgressMap(getAllProgress());
   }, []);
 
+  const clearSession = useCallback(() => {
+    libraryRequest.current++;
+    setLibrary(null);
+    setDeviceFilter('');
+    setPlayingItem(null);
+    setSelectedShowId(null);
+    setPendingPhotoId(null);
+    setShowSearch(false);
+    setShowShare(false);
+    setSettingsTab(null);
+    setInfo((prev) => (prev ? { ...prev, authenticated: false } : prev));
+  }, []);
+
   const loadLibraryData = useCallback(async () => {
+    const request = ++libraryRequest.current;
     try {
       const lib = await fetchLibrary();
+      if (request !== libraryRequest.current) return;
       setLibrary(lib);
+      setDeviceFilter((prev) =>
+        (lib.nodes?.length ?? 0) > 1 && lib.nodes?.some((node) => node.id === prev) ? prev : '',
+      );
+      setSelectedShowId((prev) => lib.shows.some((show) => show.id === prev) ? prev : null);
       setLoadError(null);
     } catch (err) {
+      if (request !== libraryRequest.current) return;
       if (err instanceof ApiError && err.status === 401) {
-        setInfo((prev) => (prev ? { ...prev, authenticated: false } : prev));
-        setLibrary(null);
+        clearSession();
         return;
       }
       setLoadError(err instanceof Error ? err.message : 'Failed to load library');
     }
-  }, []);
+  }, [clearSession]);
+
+  const reloadInfo = useCallback(async () => {
+    const infoData = await fetchInfo();
+    setInfo(infoData);
+    document.title = infoData.nodeName ? `Relay · ${infoData.nodeName}` : 'Relay';
+    if (!infoData.authRequired || infoData.authenticated) {
+      await loadLibraryData();
+    } else {
+      clearSession();
+    }
+  }, [clearSession, loadLibraryData]);
 
   const bootstrap = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const infoData = await fetchInfo();
-      setInfo(infoData);
-      document.title = infoData.nodeName ? `Relay · ${infoData.nodeName}` : 'Relay';
-      if (!infoData.authRequired || infoData.authenticated) {
-        await loadLibraryData();
-      }
+      await reloadInfo();
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : 'Unable to connect to Relay server',
@@ -95,7 +125,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [loadLibraryData]);
+  }, [reloadInfo]);
 
   useEffect(() => {
     void bootstrap();
@@ -111,7 +141,8 @@ export default function App() {
   // Global keyboard shortcuts: ⌘K / Ctrl+K and /
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!library) return;
+      if (!library || settingsTab || playingItem || showShare) return;
+      if (!showSearch && document.querySelector('[aria-modal="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setShowSearch((prev) => !prev);
@@ -133,7 +164,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [library, showSearch, playingItem, showShare]);
+  }, [library, showSearch, playingItem, showShare, settingsTab]);
 
   const handleRefresh = useCallback(async () => {
     if (isRefreshing) return;
@@ -144,15 +175,14 @@ export default function App() {
       showToast('ok', 'Library refreshed');
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setInfo((prev) => (prev ? { ...prev, authenticated: false } : prev));
-        setLibrary(null);
+        clearSession();
       } else {
         showToast('error', 'Failed to refresh library');
       }
     } finally {
       setIsRefreshing(false);
     }
-  }, [isRefreshing, loadLibraryData, showToast]);
+  }, [isRefreshing, loadLibraryData, showToast, clearSession]);
 
   const handleUnlocked = useCallback(async () => {
     setInfo((prev) => (prev ? { ...prev, authenticated: true } : prev));
@@ -161,13 +191,8 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     await logout();
-    setLibrary(null);
-    setPlayingItem(null);
-    setSelectedShowId(null);
-    setShowSearch(false);
-    setShowShare(false);
-    setInfo((prev) => (prev ? { ...prev, authenticated: false } : prev));
-  }, []);
+    clearSession();
+  }, [clearSession]);
 
   const handleClearProgress = useCallback(
     (itemId: string) => {
@@ -178,25 +203,60 @@ export default function App() {
   );
 
   const handleOpenShowFromSearch = useCallback((show: Show) => {
+    setDeviceFilter((prev) => !prev || prev === show.nodeId ? prev : '');
     setActiveTab('shows');
     setSelectedShowId(show.id);
   }, []);
 
   const handleOpenPhotoFromSearch = useCallback((item: MediaItem) => {
+    setDeviceFilter((prev) => !prev || prev === item.nodeId ? prev : '');
     setActiveTab('photos');
     setPendingPhotoId(item.id);
   }, []);
 
+  const nodes: NodeSummary[] = library?.nodes ?? [];
+  const multiNode = nodes.length > 1;
+  const filteredLibrary = useMemo(() => {
+    if (!library) return null;
+    const matchesDevice = (entry: { nodeId?: string }) =>
+      !deviceFilter || (entry.nodeId || library.nodeId) === deviceFilter;
+    const withNode = <T extends { nodeId?: string; nodeName?: string },>(entry: T) => ({
+      ...entry,
+      nodeId: entry.nodeId || library.nodeId,
+      nodeName: entry.nodeName || library.nodes?.find((node) => node.id === (entry.nodeId || library.nodeId))?.name
+        || ((entry.nodeId || library.nodeId) === library.nodeId ? library.nodeName : entry.nodeId),
+    });
+    return {
+      movies: library.movies.filter(matchesDevice).map(withNode),
+      other: library.other.filter(matchesDevice).map(withNode),
+      shows: library.shows.filter(matchesDevice).map((show) => ({
+        ...withNode(show),
+        seasons: show.seasons.map((season) => ({
+          ...season,
+          episodes: season.episodes.map(withNode),
+        })),
+      })),
+      photos: library.photos.filter(matchesDevice).map(withNode),
+      photoAlbums: library.photoAlbums.filter(matchesDevice).map(withNode),
+    };
+  }, [library, deviceFilter]);
+
   const allPlayableItems = useMemo<MediaItem[]>(() => {
-    if (!library) return [];
-    const items: MediaItem[] = [...library.movies];
-    for (const show of library.shows) {
+    if (!filteredLibrary) return [];
+    const items: MediaItem[] = [...filteredLibrary.movies];
+    for (const show of filteredLibrary.shows) {
       for (const season of show.seasons) {
         items.push(...season.episodes);
       }
     }
     return items;
-  }, [library]);
+  }, [filteredLibrary]);
+
+  const selectDevice = (id: string) => {
+    setDeviceFilter(id);
+    setSelectedShowId(null);
+    setPendingPhotoId(null);
+  };
 
   if (loading) {
     return (
@@ -235,9 +295,9 @@ export default function App() {
   }
 
   const counts = {
-    movies: library?.movies.length ?? 0,
-    shows: library?.shows.length ?? 0,
-    photos: library?.photos.length ?? 0,
+    movies: filteredLibrary?.movies.length ?? 0,
+    shows: filteredLibrary?.shows.length ?? 0,
+    photos: filteredLibrary?.photos.length ?? 0,
   };
 
   return (
@@ -250,11 +310,35 @@ export default function App() {
         onRefresh={() => void handleRefresh()}
         isRefreshing={isRefreshing}
         onOpenShare={() => setShowShare(true)}
+        onOpenSettings={() => setSettingsTab('general')}
         onLogout={info.authRequired ? () => void handleLogout() : undefined}
         counts={counts}
       />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 sm:py-8">
+        {info.isLocalHost === true && !info.roots?.length && (
+          <section className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-sky-400/20 bg-sky-400/[0.06] p-5 sm:p-6">
+            <h1 className="text-base font-semibold text-zinc-100">
+              Welcome to Relay — Add your media folders to start sharing
+            </h1>
+            <button type="button" onClick={() => setSettingsTab('folders')} className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200">
+              <FolderPlus className="h-4 w-4" /> Add media folders
+            </button>
+          </section>
+        )}
+        {multiNode && activeTab !== 'drop' && (
+          <nav aria-label="Filter by device" className="no-scrollbar mb-6 flex items-center gap-1.5 overflow-x-auto">
+            <button type="button" aria-pressed={!deviceFilter} onClick={() => selectDevice('')} className={`shrink-0 rounded-full border px-3 py-1.5 text-xs font-medium ${!deviceFilter ? 'border-white/20 bg-white/[0.12] text-white' : 'border-white/[0.07] bg-white/[0.03] text-zinc-400 hover:text-white'}`}>
+              All Devices
+            </button>
+            {nodes.map((node) => (
+              <button key={node.id} type="button" aria-pressed={deviceFilter === node.id} aria-label={`${node.name}, ${node.online ? 'online' : 'offline'}`} onClick={() => selectDevice(node.id)} className={`flex shrink-0 items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium ${deviceFilter === node.id ? 'border-white/20 bg-white/[0.12] text-white' : 'border-white/[0.07] bg-white/[0.03] text-zinc-400 hover:text-white'}`}>
+                <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${node.online ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
+                {node.name}
+              </button>
+            ))}
+          </nav>
+        )}
         {loadError && !library ? (
           <div className="flex flex-col items-center justify-center rounded-3xl border border-rose-500/20 bg-rose-500/[0.06] px-6 py-16 text-center">
             <AlertCircle className="mb-3 h-6 w-6 text-rose-400" />
@@ -267,7 +351,7 @@ export default function App() {
               Try again
             </button>
           </div>
-        ) : !library ? (
+        ) : !filteredLibrary ? (
           <div className="flex items-center justify-center py-24 text-zinc-500">
             <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
             <span className="text-xs">Loading library…</span>
@@ -276,8 +360,9 @@ export default function App() {
           <div className="animate-fade-in">
             {activeTab === 'movies' && (
               <MoviesView
-                movies={library.movies}
-                other={library.other}
+                movies={filteredLibrary.movies}
+                other={filteredLibrary.other}
+                showNodeName={multiNode}
                 progressMap={progressMap}
                 onPlay={setPlayingItem}
                 onClearProgress={handleClearProgress}
@@ -287,7 +372,8 @@ export default function App() {
 
             {activeTab === 'shows' && (
               <ShowsView
-                shows={library.shows}
+                shows={filteredLibrary.shows}
+                showNodeName={multiNode}
                 progressMap={progressMap}
                 onPlay={setPlayingItem}
                 selectedShowId={selectedShowId}
@@ -297,8 +383,10 @@ export default function App() {
 
             {activeTab === 'photos' && (
               <PhotosView
-                photos={library.photos}
-                albums={library.photoAlbums}
+                key={deviceFilter}
+                photos={filteredLibrary.photos}
+                albums={filteredLibrary.photoAlbums}
+                showNodeName={multiNode}
                 initialPhotoId={pendingPhotoId}
                 onClearInitialPhoto={() => setPendingPhotoId(null)}
               />
@@ -352,6 +440,14 @@ export default function App() {
           onPlayVideo={setPlayingItem}
           onOpenShow={handleOpenShowFromSearch}
           onOpenPhoto={handleOpenPhotoFromSearch}
+        />
+      )}
+
+      {settingsTab && info.isLocalHost === true && (
+        <SettingsModal
+          initialTab={settingsTab}
+          onClose={() => setSettingsTab(null)}
+          onChanged={reloadInfo}
         />
       )}
 

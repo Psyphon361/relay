@@ -41,6 +41,19 @@ export function VideoPlayerModal({
   const [copied, setCopied] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [resumedAt, setResumedAt] = useState<number | null>(null);
+  const [selectedSubtitleId, setSelectedSubtitleId] = useState('');
+
+  const subtitles = item.subtitles ?? [];
+  const crossOrigin = useMemo(() => {
+    if (item.subtitles?.length) return 'anonymous';
+    try {
+      return new URL(item.streamUrl, window.location.href).origin !== window.location.origin
+        ? 'anonymous'
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [item.streamUrl, item.subtitles]);
 
   const externalAbsUrl = useMemo(
     () => getAbsoluteUrl(item.externalStreamUrl || item.streamUrl),
@@ -67,7 +80,43 @@ export function VideoPlayerModal({
     hasResumedRef.current = false;
     setMediaError(null);
     setResumedAt(null);
+    setSelectedSubtitleId('');
   }, [item.id]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const syncSubtitleSelection = () => {
+      const showingTrack = Array.from(video.querySelectorAll('track')).find(
+        (element) => element.track.mode === 'showing',
+      );
+      setSelectedSubtitleId(showingTrack?.dataset.subtitleId ?? '');
+    };
+    const tracks = video.textTracks;
+    tracks.addEventListener('change', syncSubtitleSelection);
+    tracks.addEventListener('addtrack', syncSubtitleSelection);
+    tracks.addEventListener('removetrack', syncSubtitleSelection);
+    syncSubtitleSelection();
+    return () => {
+      tracks.removeEventListener('change', syncSubtitleSelection);
+      tracks.removeEventListener('addtrack', syncSubtitleSelection);
+      tracks.removeEventListener('removetrack', syncSubtitleSelection);
+    };
+  }, [item.id]);
+
+  const selectSubtitle = (id: string) => {
+    const video = videoRef.current;
+    if (!video) return;
+    const selectedTrack = Array.from(video.querySelectorAll('track')).find(
+      (element) => element.dataset.subtitleId === id,
+    )?.track;
+    for (const track of Array.from(video.textTracks)) {
+      if (track.kind === 'subtitles' || track.kind === 'captions') {
+        track.mode = track === selectedTrack ? 'showing' : 'disabled';
+      }
+    }
+    setSelectedSubtitleId(id);
+  };
 
   // Lock body scroll while player is open
   useEffect(() => {
@@ -82,7 +131,7 @@ export function VideoPlayerModal({
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
         return;
       }
       const video = videoRef.current;
@@ -230,7 +279,9 @@ export function VideoPlayerModal({
         {/* Video stage */}
         <div className="relative flex aspect-video w-full items-center justify-center bg-black">
           <video
+            key={item.id}
             ref={videoRef}
+            crossOrigin={crossOrigin}
             src={item.streamUrl}
             controls
             playsInline
@@ -246,12 +297,39 @@ export function VideoPlayerModal({
               )
             }
             className="h-full w-full bg-black outline-none"
-          />
+          >
+            {subtitles.map((subtitle) => (
+              <track
+                key={subtitle.id}
+                data-subtitle-id={subtitle.id}
+                kind="subtitles"
+                label={subtitle.label}
+                srcLang={subtitle.lang || 'en'}
+                src={subtitle.url}
+              />
+            ))}
+          </video>
         </div>
 
         {/* Action bar */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-white/[0.07] bg-[#0e0e12] px-4 py-3 sm:px-5">
           <div className="flex flex-wrap items-center gap-2">
+            {subtitles.length > 0 && (
+              <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                <span>CC</span>
+                <select
+                  aria-label="Subtitles (CC)"
+                  value={selectedSubtitleId}
+                  onChange={(event) => selectSubtitle(event.currentTarget.value)}
+                  className="max-w-[12rem] rounded-full border border-white/[0.1] bg-[#18181c] px-2.5 py-1.5 text-xs text-zinc-100 focus-visible:outline-2 focus-visible:outline-sky-400"
+                >
+                  <option value="">Off</option>
+                  {subtitles.map((subtitle) => (
+                    <option key={subtitle.id} value={subtitle.id}>{subtitle.label}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             <a
               href={vlcUrl}
               className="flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:border-orange-400/40 hover:bg-orange-500/15 hover:text-orange-100"

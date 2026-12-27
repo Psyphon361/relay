@@ -18,11 +18,29 @@ export interface InfoResponse {
   readOnly: boolean;
   uploadEnabled: boolean;
   roots: RootInfo[];
+  isLocalHost?: boolean;
+}
+
+export interface SubtitleTrack {
+  id: string;
+  label: string;
+  lang?: string;
+  relPath: string;
+  url: string;
+}
+
+export interface NodeSummary {
+  id: string;
+  name: string;
+  local: boolean;
+  online: boolean;
+  baseUrl?: string;
 }
 
 export interface MediaItem {
   id: string;
   nodeId: string;
+  nodeName?: string;
   rootId: string;
   relPath: string;
   name: string;
@@ -39,6 +57,7 @@ export interface MediaItem {
   album?: string;
   season?: number;
   episode?: number;
+  subtitles?: SubtitleTrack[];
 }
 
 export interface Season {
@@ -50,6 +69,7 @@ export interface Season {
 export interface Show {
   id: string;
   nodeId: string;
+  nodeName?: string;
   rootId: string;
   relPath: string;
   title: string;
@@ -59,6 +79,8 @@ export interface Show {
 }
 
 export interface PhotoAlbum {
+  nodeId?: string;
+  nodeName?: string;
   rootId: string;
   relPath: string;
   title: string;
@@ -76,6 +98,66 @@ export interface LibraryResponse {
   photos: MediaItem[];
   photoAlbums: PhotoAlbum[];
   other: MediaItem[];
+  nodes?: NodeSummary[];
+}
+
+export type LibrarySnapshot = LibraryResponse;
+
+export interface AdminRoot extends RootInfo {
+  path: string;
+}
+
+export interface DiscoveredPeer {
+  id: string;
+  name: string;
+  baseUrl: string;
+}
+
+export interface PeerSummary extends DiscoveredPeer {
+  online: boolean;
+}
+
+export interface AdminConfig {
+  nodeId: string;
+  nodeName: string;
+  hostname: string;
+  port: number;
+  readOnly: boolean;
+  hasPin: boolean;
+  uploadRootId: string;
+  roots: AdminRoot[];
+  peers: PeerSummary[];
+}
+
+export interface AdminSettings {
+  nodeName?: string;
+  readOnly?: boolean;
+  uploadRootId?: string;
+  pin?: string;
+  clearPin?: boolean;
+}
+
+export interface HostDirEntry {
+  name: string;
+  path: string;
+  hasChildren: boolean;
+}
+
+export interface HostFSListing {
+  current: string;
+  parent: string;
+  shortcuts: HostDirEntry[];
+  dirs: HostDirEntry[];
+}
+
+export interface AdminPeersResponse {
+  paired: PeerSummary[];
+  discovered: DiscoveredPeer[];
+}
+
+export interface PairCodeResponse {
+  code: string;
+  expiresAt: string;
 }
 
 export interface UploadResultFile {

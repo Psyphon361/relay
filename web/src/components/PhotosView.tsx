@@ -13,6 +13,7 @@ import type { MediaItem, PhotoAlbum } from '../types.ts';
 import { MediaThumb } from './MediaThumb.tsx';
 
 interface PhotosViewProps {
+  showNodeName: boolean;
   photos: MediaItem[];
   albums: PhotoAlbum[];
   initialPhotoId?: string | null;
@@ -20,6 +21,7 @@ interface PhotosViewProps {
 }
 
 export function PhotosView({
+  showNodeName,
   photos,
   albums,
   initialPhotoId,
@@ -31,16 +33,23 @@ export function PhotosView({
   const filteredPhotos = useMemo(() => {
     if (selectedAlbumKey === '__all__') return photos;
     return photos.filter(
-      (p) => `${p.rootId}:${p.album || ''}` === selectedAlbumKey,
+      (p) => JSON.stringify([p.nodeId, p.rootId, p.album || '']) === selectedAlbumKey,
     );
   }, [photos, selectedAlbumKey]);
 
   const activeAlbum = useMemo(() => {
     if (selectedAlbumKey === '__all__') return null;
     return (
-      albums.find((a) => `${a.rootId}:${a.relPath}` === selectedAlbumKey) ?? null
+      albums.find((a) => JSON.stringify([a.nodeId, a.rootId, a.relPath]) === selectedAlbumKey) ?? null
     );
   }, [albums, selectedAlbumKey]);
+
+  useEffect(() => {
+    if (selectedAlbumKey !== '__all__' && !activeAlbum) {
+      setSelectedAlbumKey('__all__');
+      setLightboxIndex(null);
+    }
+  }, [selectedAlbumKey, activeAlbum]);
 
   // Open lightbox directly when jumping from global search
   useEffect(() => {
@@ -56,6 +65,10 @@ export function PhotosView({
   // Lightbox keyboard navigation
   useEffect(() => {
     if (lightboxIndex === null) return;
+    if (!filteredPhotos[lightboxIndex]) {
+      setLightboxIndex(null);
+      return;
+    }
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
 
@@ -80,7 +93,7 @@ export function PhotosView({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKey);
     };
-  }, [lightboxIndex, filteredPhotos.length]);
+  }, [lightboxIndex, filteredPhotos]);
 
   const activePhoto =
     lightboxIndex !== null ? filteredPhotos[lightboxIndex] ?? null : null;
@@ -122,7 +135,7 @@ export function PhotosView({
             </button>
 
             {albums.map((album) => {
-              const key = `${album.rootId}:${album.relPath}`;
+              const key = JSON.stringify([album.nodeId, album.rootId, album.relPath]);
               const active = selectedAlbumKey === key;
               return (
                 <div
@@ -157,6 +170,9 @@ export function PhotosView({
                       <p className="truncate text-[13px] font-medium text-zinc-100">
                         {album.title}
                       </p>
+                      {showNodeName && album.nodeName && (
+                        <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{album.nodeName}</span>
+                      )}
                     </div>
                   </button>
 

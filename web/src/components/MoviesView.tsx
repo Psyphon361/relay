@@ -5,6 +5,7 @@ import type { MediaItem, PlaybackProgress } from '../types.ts';
 import { MediaThumb } from './MediaThumb.tsx';
 
 interface MoviesViewProps {
+  showNodeName: boolean;
   movies: MediaItem[];
   other: MediaItem[];
   progressMap: Record<string, PlaybackProgress>;
@@ -14,6 +15,7 @@ interface MoviesViewProps {
 }
 
 export function MoviesView({
+  showNodeName,
   movies,
   other,
   progressMap,
@@ -90,6 +92,9 @@ export function MoviesView({
                       <p className="mt-0.5 text-[11px] text-zinc-500">
                         {formatDuration(remaining)} left
                       </p>
+                      {showNodeName && item.nodeName && (
+                        <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{item.nodeName}</span>
+                      )}
                     </div>
                   </button>
 
@@ -193,6 +198,9 @@ export function MoviesView({
                         </span>
                         <span className="font-mono">{formatBytes(movie.size)}</span>
                       </div>
+                      {showNodeName && movie.nodeName && (
+                        <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{movie.nodeName}</span>
+                      )}
                     </button>
 
                     <a
@@ -240,6 +248,9 @@ export function MoviesView({
                     <p className="font-mono text-[11px] text-zinc-500">
                       {normalizeExt(file.ext)} · {formatBytes(file.size)}
                     </p>
+                    {showNodeName && file.nodeName && (
+                      <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{file.nodeName}</span>
+                    )}
                   </div>
                 </div>
 

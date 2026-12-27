@@ -1,4 +1,13 @@
-import type { InfoResponse, LibraryResponse, UploadResponse } from '../types.ts';
+import type {
+  AdminConfig,
+  AdminPeersResponse,
+  AdminSettings,
+  HostFSListing,
+  InfoResponse,
+  LibraryResponse,
+  PairCodeResponse,
+  UploadResponse,
+} from '../types.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -65,6 +74,55 @@ export async function refreshLibrary(): Promise<{ ok: boolean; scannedAt: string
   });
   if (!res.ok) throw await parseError(res);
   return (await res.json()) as { ok: boolean; scannedAt: string };
+}
+
+async function adminRequest<T>(path: string, method = 'GET', body?: object): Promise<T> {
+  const res = await fetch(`/api/v1/admin/${path}`, {
+    method,
+    credentials: 'same-origin',
+    ...(body && {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()) as T;
+}
+
+export function fetchAdminConfig(): Promise<AdminConfig> {
+  return adminRequest('config');
+}
+
+export function addAdminRoot(path: string, name?: string): Promise<AdminConfig> {
+  return adminRequest('roots', 'POST', { path, name });
+}
+
+export function removeAdminRoot(id: string): Promise<AdminConfig> {
+  return adminRequest(`roots/${encodeURIComponent(id)}`, 'DELETE');
+}
+
+export function updateAdminSettings(settings: AdminSettings): Promise<AdminConfig> {
+  return adminRequest('settings', 'POST', settings);
+}
+
+export function fetchHostFS(path?: string): Promise<HostFSListing> {
+  return adminRequest(path === undefined ? 'fs' : `fs?path=${encodeURIComponent(path)}`);
+}
+
+export function fetchAdminPeers(): Promise<AdminPeersResponse> {
+  return adminRequest('peers');
+}
+
+export function generatePairCode(): Promise<PairCodeResponse> {
+  return adminRequest('peers/pair-code', 'POST');
+}
+
+export function pairPeer(baseUrl: string, code: string): Promise<AdminPeersResponse> {
+  return adminRequest('peers/pair', 'POST', { baseUrl, code });
+}
+
+export function unpairPeer(id: string): Promise<AdminPeersResponse> {
+  return adminRequest(`peers/${encodeURIComponent(id)}`, 'DELETE');
 }
 
 export interface UploadProgressInfo {
