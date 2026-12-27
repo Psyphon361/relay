@@ -1,0 +1,367 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"runtime"
+	"strings"
+	"syscall"
+
+	"relay/internal/config"
+)
+
+type stagedUpload struct {
+	root  *os.Root
+	stage string
+	name  string
+	size  int64
+}
+
+const (
+	maxUploadFiles = 64
+	maxUploadParts = 128
+)
+
+type uploadedFile struct {
+	Name    string `json:"name"`
+	RelPath string `json:"relPath"`
+	Size    int64  `json:"size"`
+}
+
+func (s *Server) uploadEnabled() bool {
+	if s.cfg.ReadOnly || s.cfg.UploadRootID == "" {
+		return false
+	}
+	_, _, err := s.roots.OpenRoot(s.cfg.UploadRootID)
+	return err == nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+// multipartBody distinguishes a real final boundary from unexpected EOF while
+// parsing headers for the next part. The multipart package can return plain EOF
+// for both cases. A final boundary without a trailing newline is also valid.
+type multipartBody struct {
+	io.ReadCloser
+	marker []byte
+	tail   []byte
+}
+
+func (b *multipartBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		// The marker is at most the boundary length plus its delimiters.
+		// Preserve only the tail of the most recently read bytes.
+		keep := len(b.marker) + 1024
+		if n >= keep {
+			b.tail = append(b.tail[:0], p[n-keep:n]...)
+		} else {
+			b.tail = append(b.tail, p[:n]...)
+			if len(b.tail) > keep {
+				b.tail = append(b.tail[:0], b.tail[len(b.tail)-keep:]...)
+			}
+		}
+	}
+	if err == io.EOF && !bytes.HasSuffix(bytes.TrimRight(b.tail, " \t\r\n"), b.marker) {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func uploadReadError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		apiError(w, http.StatusRequestEntityTooLarge, "upload_too_large")
+		return
+	}
+	apiError(w, http.StatusBadRequest, "invalid_upload")
+}
+
+func openUploadTarget(root *os.Root, subdir string) (*os.Root, string, error) {
+	canonical, valid := visiblePath(subdir)
+	if !valid {
+		return nil, "", os.ErrInvalid
+	}
+	info, err := lstatVisiblePath(root, canonical)
+	if err != nil || !info.IsDir() {
+		return nil, "", os.ErrInvalid
+	}
+	if canonical == "" {
+		return root, canonical, nil
+	}
+	target, err := root.OpenRoot(localPath(canonical))
+	if err != nil {
+		return nil, "", err
+	}
+	opened, err := target.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		_ = target.Close()
+		return nil, "", os.ErrInvalid
+	}
+	return target, canonical, nil
+}
+
+// copyUpload creates a fresh file without replacing an existing entry.
+func copyUpload(ctx context.Context, item stagedUpload, target *os.Root, name string) error {
+	info, err := item.root.Lstat(item.stage)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return os.ErrInvalid
+	}
+	source, err := item.root.Open(item.stage)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	opened, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return os.ErrInvalid
+	}
+	dest, err := target.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dest, contextReader{ctx, source})
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = dest.Sync()
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if closeErr := dest.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = target.Remove(name)
+	}
+	return err
+}
+
+func linkUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EXDEV) ||
+		(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(1)) ||
+			errors.Is(err, syscall.Errno(17)) || errors.Is(err, syscall.Errno(50))))
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	if !s.uploadEnabled() {
+		apiError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	select {
+	case s.uploads <- struct{}{}:
+		defer func() { <-s.uploads }()
+	case <-r.Context().Done():
+		return
+	}
+	root, _, err := s.roots.OpenRoot(s.cfg.UploadRootID)
+	if err != nil {
+		apiError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	limit := s.MaxUploadBytes
+	if limit <= 0 {
+		limit = DefaultMaxUploadBytes
+	}
+	if r.ContentLength > limit {
+		apiError(w, http.StatusRequestEntityTooLarge, "upload_too_large")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || params["boundary"] == "" {
+		apiError(w, http.StatusBadRequest, "invalid_upload")
+		return
+	}
+	r.Body = &multipartBody{ReadCloser: r.Body, marker: []byte("\n--" + params["boundary"] + "--")}
+	reader, err := r.MultipartReader()
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "invalid_upload")
+		return
+	}
+	query := r.URL.Query()
+	subdir := query.Get("subdir")
+	subdirSet := query.Has("subdir")
+	var target *os.Root
+	var canonical string
+	var staged []stagedUpload
+	defer func() {
+		for _, item := range staged {
+			if item.stage != "" {
+				_ = item.root.Remove(item.stage)
+			}
+		}
+		if target != nil && target != root {
+			_ = target.Close()
+		}
+	}()
+	validateTarget := func() bool {
+		target, canonical, err = openUploadTarget(root, subdir)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, "invalid_path")
+			return false
+		}
+		return true
+	}
+	if subdirSet && !validateTarget() {
+		return
+	}
+	for partCount := 0; ; partCount++ {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			uploadReadError(w, err)
+			return
+		}
+		if partCount >= maxUploadParts {
+			apiError(w, http.StatusBadRequest, "invalid_upload")
+			return
+		}
+		if part.FormName() == "subdir" && part.FileName() == "" {
+			data, err := io.ReadAll(io.LimitReader(contextReader{r.Context(), part}, 4097))
+			if err != nil {
+				uploadReadError(w, err)
+				return
+			}
+			if len(data) > 4096 || (subdirSet && subdir != string(data)) {
+				apiError(w, http.StatusBadRequest, "invalid_path")
+				return
+			}
+			subdir, subdirSet = string(data), true
+			if target == nil && !validateTarget() {
+				return
+			}
+			continue
+		}
+		if part.FormName() != "file" || len(staged) >= maxUploadFiles {
+			apiError(w, http.StatusBadRequest, "invalid_upload")
+			return
+		}
+		// Part.FileName strips path components, so validate the original name.
+		_, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+		name, nameErr := config.SanitizeFilename(params["filename"])
+		if err != nil || nameErr != nil || strings.HasPrefix(name, ".") {
+			apiError(w, http.StatusBadRequest, "invalid_filename")
+			return
+		}
+		stageRoot := target
+		if stageRoot == nil {
+			stageRoot = root
+		}
+		item := stagedUpload{root: stageRoot, stage: ".relay-part-" + randomToken(), name: name}
+		file, err := stageRoot.OpenFile(item.stage, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err != nil {
+			apiError(w, http.StatusInternalServerError, "upload_failed")
+			return
+		}
+		staged = append(staged, item)
+		size, copyErr := io.Copy(file, contextReader{r.Context(), part})
+		var syncErr error
+		if copyErr == nil {
+			syncErr = file.Sync()
+		}
+		closeErr := file.Close()
+		if copyErr != nil {
+			uploadReadError(w, copyErr)
+			return
+		}
+		if syncErr != nil || closeErr != nil {
+			apiError(w, http.StatusInternalServerError, "upload_failed")
+			return
+		}
+		staged[len(staged)-1].size = size
+	}
+	if len(staged) == 0 || r.Context().Err() != nil {
+		apiError(w, http.StatusBadRequest, "invalid_upload")
+		return
+	}
+	if target == nil && !validateTarget() {
+		return
+	}
+	info, err := lstatVisiblePath(root, canonical)
+	opened, statErr := target.Stat(".")
+	if err != nil || statErr != nil || !os.SameFile(info, opened) {
+		apiError(w, http.StatusBadRequest, "invalid_path")
+		return
+	}
+	for i, item := range staged {
+		if item.root == target {
+			continue
+		}
+		stage := ".relay-part-" + randomToken()
+		if err := copyUpload(r.Context(), item, target, stage); err != nil {
+			apiError(w, http.StatusInternalServerError, "upload_failed")
+			return
+		}
+		if err := item.root.Remove(item.stage); err != nil {
+			_ = target.Remove(stage)
+			apiError(w, http.StatusInternalServerError, "upload_failed")
+			return
+		}
+		staged[i].root, staged[i].stage = target, stage
+	}
+	uploaded := []uploadedFile{}
+	defer func() {
+		if len(uploaded) > 0 {
+			s.refreshAsync()
+		}
+	}()
+	for i, item := range staged {
+		for {
+			if r.Context().Err() != nil {
+				return
+			}
+			name, err := config.UniqueFilename(target, "", item.name)
+			if err != nil {
+				apiError(w, http.StatusInternalServerError, "upload_failed")
+				return
+			}
+			rel := path.Join(canonical, name)
+			err = target.Link(item.stage, name)
+			if linkUnsupported(err) {
+				err = copyUpload(r.Context(), item, target, name)
+			}
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			if err != nil {
+				apiError(w, http.StatusInternalServerError, "upload_failed")
+				return
+			}
+			if item.root.Remove(item.stage) == nil {
+				staged[i].stage = ""
+			}
+			uploaded = append(uploaded, uploadedFile{name, rel, item.size})
+			break
+		}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"uploaded": uploaded})
+}

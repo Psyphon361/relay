@@ -248,6 +248,23 @@ func TestSanitizeFilename(t *testing.T) {
 	}
 }
 
+func TestSanitizeForbiddenCharacters(t *testing.T) {
+	forbidden := []rune("<>\"|?*")
+	for r := rune(0); r < 0x20; r++ {
+		forbidden = append(forbidden, r)
+	}
+	for _, r := range forbidden {
+		filename := "file" + string(r) + ".txt"
+		if _, err := SanitizeFilename(filename); err == nil {
+			t.Errorf("SanitizeFilename(%q) was accepted", filename)
+		}
+		rel := "nested/" + filename
+		if _, err := SanitizeRelPath(rel); err == nil {
+			t.Errorf("SanitizeRelPath(%q) was accepted", rel)
+		}
+	}
+}
+
 func TestUniqueFilename(t *testing.T) {
 	rootPath := t.TempDir()
 	root, err := os.OpenRoot(rootPath)

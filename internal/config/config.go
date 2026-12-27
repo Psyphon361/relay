@@ -294,7 +294,11 @@ func canonicalPath(path string) (string, error) {
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		return resolved, err
 	}
-	parent, err := canonicalPath(filepath.Dir(abs))
+	parentPath := filepath.Dir(abs)
+	if parentPath == abs {
+		return "", err
+	}
+	parent, err := canonicalPath(parentPath)
 	if err != nil {
 		return "", err
 	}
@@ -375,7 +379,8 @@ func SanitizeRelPath(rel string) (string, error) {
 
 func SanitizeFilename(filename string) (string, error) {
 	if filename == "" || filename == "." || filename == ".." ||
-		strings.ContainsAny(filename, "/\\\x00:") ||
+		strings.ContainsAny(filename, "/\\:<>\"|?*") ||
+		strings.ContainsFunc(filename, func(r rune) bool { return r < 0x20 }) ||
 		strings.HasSuffix(filename, ".") || strings.HasSuffix(filename, " ") {
 		return "", fmt.Errorf("invalid filename %q", filename)
 	}
