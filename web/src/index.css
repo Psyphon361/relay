@@ -6,6 +6,8 @@
   --color-obsidian-800: #18181c;
   --color-obsidian-700: #27272d;
   --color-obsidian-600: #3f3f46;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
 }
 
 @layer base {
@@ -16,5 +18,109 @@
     background-color: var(--color-obsidian-950);
     color: #f4f4f5;
     color-scheme: dark;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
+
+  * {
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+}
+
+/* Subtle obsidian ambient background */
+.relay-canvas {
+  background-color: #09090b;
+  background-image:
+    radial-gradient(60% 40% at 50% -10%, rgba(56, 189, 248, 0.06), transparent 70%),
+    radial-gradient(40% 30% at 85% 10%, rgba(167, 139, 250, 0.04), transparent 70%);
+  background-attachment: fixed;
+}
+
+/* Hairline elevated glass surface */
+.hairline-surface {
+  background-color: rgba(17, 17, 20, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.hairline-card {
+  background-color: #111114;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  transition: border-color 180ms ease, background-color 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease;
+}
+
+.hairline-card:hover {
+  background-color: #151519;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+
+/* Minimal dark scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes relayFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes relayScaleIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes relaySlideInRight {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-fade-in {
+  animation: relayFadeIn 180ms ease-out both;
+}
+
+.animate-scale-in {
+  animation: relayScaleIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-slide-in-right {
+  animation: relaySlideInRight 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }

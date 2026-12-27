@@ -1,0 +1,325 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FolderArchive,
+  Image as ImageIcon,
+  X,
+} from 'lucide-react';
+import { formatBytes } from '../lib/utils.ts';
+import type { MediaItem, PhotoAlbum } from '../types.ts';
+import { MediaThumb } from './MediaThumb.tsx';
+
+interface PhotosViewProps {
+  photos: MediaItem[];
+  albums: PhotoAlbum[];
+  initialPhotoId?: string | null;
+  onClearInitialPhoto?: () => void;
+}
+
+export function PhotosView({
+  photos,
+  albums,
+  initialPhotoId,
+  onClearInitialPhoto,
+}: PhotosViewProps) {
+  const [selectedAlbumKey, setSelectedAlbumKey] = useState<string>('__all__');
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+
+  const filteredPhotos = useMemo(() => {
+    if (selectedAlbumKey === '__all__') return photos;
+    return photos.filter(
+      (p) => `${p.rootId}:${p.album || ''}` === selectedAlbumKey,
+    );
+  }, [photos, selectedAlbumKey]);
+
+  const activeAlbum = useMemo(() => {
+    if (selectedAlbumKey === '__all__') return null;
+    return (
+      albums.find((a) => `${a.rootId}:${a.relPath}` === selectedAlbumKey) ?? null
+    );
+  }, [albums, selectedAlbumKey]);
+
+  // Open lightbox directly when jumping from global search
+  useEffect(() => {
+    if (!initialPhotoId) return;
+    setSelectedAlbumKey('__all__');
+    const idx = photos.findIndex((p) => p.id === initialPhotoId);
+    if (idx >= 0) {
+      setLightboxIndex(idx);
+    }
+    onClearInitialPhoto?.();
+  }, [initialPhotoId, photos, onClearInitialPhoto]);
+
+  // Lightbox keyboard navigation
+  useEffect(() => {
+    if (lightboxIndex === null) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxIndex(null);
+      } else if (e.key === 'ArrowRight') {
+        setLightboxIndex((prev) =>
+          prev === null ? null : (prev + 1) % filteredPhotos.length,
+        );
+      } else if (e.key === 'ArrowLeft') {
+        setLightboxIndex((prev) =>
+          prev === null
+            ? null
+            : (prev - 1 + filteredPhotos.length) % filteredPhotos.length,
+        );
+      }
+    };
+
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [lightboxIndex, filteredPhotos.length]);
+
+  const activePhoto =
+    lightboxIndex !== null ? filteredPhotos[lightboxIndex] ?? null : null;
+
+  return (
+    <div className="space-y-8">
+      {/* Album Filter Strip */}
+      {albums.length > 0 && (
+        <section>
+          <div className="mb-3 flex items-baseline justify-between">
+            <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
+              Albums
+            </h2>
+            <span className="font-mono text-xs text-zinc-500">
+              {albums.length} {albums.length === 1 ? 'album' : 'albums'}
+            </span>
+          </div>
+
+          <div className="no-scrollbar -mx-4 flex gap-3 overflow-x-auto px-4 pb-2 sm:mx-0 sm:px-0">
+            {/* All Photos pill card */}
+            <button
+              type="button"
+              onClick={() => setSelectedAlbumKey('__all__')}
+              className={`flex w-44 shrink-0 flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
+                selectedAlbumKey === '__all__'
+                  ? 'border-white/25 bg-white/[0.1] text-white shadow-[0_8px_24px_-12px_rgba(0,0,0,0.8)]'
+                  : 'border-white/[0.07] bg-[#111114] text-zinc-300 hover:border-white/[0.15] hover:bg-[#16161b]'
+              }`}
+            >
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05]">
+                <ImageIcon className="h-4 w-4" strokeWidth={1.7} />
+              </div>
+              <div className="mt-4">
+                <p className="truncate text-[13px] font-medium">All Photos</p>
+                <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
+                  {photos.length} items
+                </p>
+              </div>
+            </button>
+
+            {albums.map((album) => {
+              const key = `${album.rootId}:${album.relPath}`;
+              const active = selectedAlbumKey === key;
+              return (
+                <div
+                  key={key}
+                  className={`group relative flex w-56 shrink-0 flex-col overflow-hidden rounded-2xl border transition-all ${
+                    active
+                      ? 'border-sky-400/50 bg-[#15181f] shadow-[0_8px_28px_-12px_rgba(56,189,248,0.28)]'
+                      : 'border-white/[0.07] bg-[#111114] hover:border-white/[0.16] hover:bg-[#15151a]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAlbumKey(key)}
+                    className="block w-full text-left focus:outline-none"
+                  >
+                    <div className="relative h-24 w-full overflow-hidden">
+                      <MediaThumb
+                        src={album.coverThumbUrl}
+                        alt={album.title}
+                        kind="photo"
+                        aspectClass="h-full w-full"
+                        compact
+                        imgClassName="group-hover:scale-[1.04]"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+                      <div className="absolute right-2.5 bottom-2 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 font-mono text-[10px] text-zinc-200 backdrop-blur-md">
+                        {album.count}
+                      </div>
+                    </div>
+
+                    <div className="px-3.5 pt-2.5 pb-1.5">
+                      <p className="truncate text-[13px] font-medium text-zinc-100">
+                        {album.title}
+                      </p>
+                    </div>
+                  </button>
+
+                  <div className="px-3.5 pb-3">
+                    <a
+                      href={album.zipUrl}
+                      download
+                      className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:border-white/[0.18] hover:bg-white/[0.1] hover:text-white"
+                    >
+                      <FolderArchive className="h-3 w-3" />
+                      <span>Download Album (.zip)</span>
+                    </a>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Photo Grid */}
+      <section>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2.5">
+            <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
+              {activeAlbum ? activeAlbum.title : 'Photos'}
+            </h2>
+            <span className="font-mono text-xs text-zinc-500">
+              {filteredPhotos.length}
+            </span>
+          </div>
+
+          {activeAlbum && (
+            <a
+              href={activeAlbum.zipUrl}
+              download
+              className="flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:border-white/[0.22] hover:bg-white/[0.12]"
+            >
+              <FolderArchive className="h-3.5 w-3.5" />
+              <span>Download Album (.zip)</span>
+            </a>
+          )}
+        </div>
+
+        {filteredPhotos.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-white/[0.09] bg-[#111114]/50 px-6 py-20 text-center">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.03] text-zinc-500">
+              <ImageIcon className="h-5 w-5" strokeWidth={1.6} />
+            </div>
+            <p className="text-sm font-medium text-zinc-300">No photos found</p>
+            <p className="mt-1 text-xs text-zinc-500">
+              Add images to your Photos folder and hit Refresh.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3 md:grid-cols-4 lg:grid-cols-5">
+            {filteredPhotos.map((photo, idx) => (
+              <button
+                key={photo.id}
+                type="button"
+                onClick={() => setLightboxIndex(idx)}
+                className="group relative overflow-hidden rounded-xl border border-white/[0.07] bg-[#111114] focus:ring-2 focus:ring-sky-400/50 focus:outline-none"
+              >
+                <MediaThumb
+                  src={photo.thumbUrl || photo.streamUrl}
+                  alt={photo.name}
+                  ext={photo.ext}
+                  size={photo.size}
+                  kind="photo"
+                  aspectClass="aspect-square"
+                  compact
+                  imgClassName="group-hover:scale-[1.04]"
+                />
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent p-2.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                  <p className="truncate text-left text-[11px] font-medium text-zinc-100">
+                    {photo.name}
+                  </p>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Fullscreen Lightbox */}
+      {activePhoto && lightboxIndex !== null && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-2xl animate-fade-in"
+          role="dialog"
+          aria-modal="true"
+          aria-label={activePhoto.name}
+        >
+          {/* Top bar */}
+          <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] px-4 py-3 sm:px-6">
+            <div className="min-w-0">
+              <p className="truncate text-sm font-medium text-zinc-100">
+                {activePhoto.name}
+              </p>
+              <p className="font-mono text-[11px] text-zinc-500">
+                {lightboxIndex + 1} / {filteredPhotos.length} ·{' '}
+                {formatBytes(activePhoto.size)}
+                {activePhoto.album ? ` · ${activePhoto.album}` : ''}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <a
+                href={activePhoto.downloadUrl}
+                download={activePhoto.name}
+                className="flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.16]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Download</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setLightboxIndex(null)}
+                aria-label="Close lightbox"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.06] text-zinc-200 transition-colors hover:bg-white/[0.15] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Image area */}
+          <div className="relative flex flex-1 items-center justify-center overflow-hidden p-4 sm:p-8">
+            <img
+              key={activePhoto.id}
+              src={activePhoto.streamUrl}
+              alt={activePhoto.name}
+              className="max-h-full max-w-full rounded-lg object-contain shadow-2xl select-none"
+            />
+
+            {filteredPhotos.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxIndex(
+                      (lightboxIndex - 1 + filteredPhotos.length) %
+                        filteredPhotos.length,
+                    )
+                  }
+                  aria-label="Previous photo"
+                  className="absolute top-1/2 left-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:left-6"
+                >
+                  <ChevronLeft className="h-5 w-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxIndex((lightboxIndex + 1) % filteredPhotos.length)
+                  }
+                  aria-label="Next photo"
+                  className="absolute top-1/2 right-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-6"
+                >
+                  <ChevronRight className="h-5 w-5" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
