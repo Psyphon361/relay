@@ -1,0 +1,169 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"relay/internal/config"
+	"relay/internal/library"
+)
+
+func TestParseFlags(t *testing.T) {
+	opts, err := parseFlags([]string{"--dir", "one", "--dir", "two", "--upload-dir", "uploads", "--pin", "0123", "--read-only", "--port", "0", "--name", "Media", "--hostname", "home", "--no-mdns"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(opts.dirs, ",") != "one,two" || opts.uploadDir != "uploads" || opts.pin != "0123" || !opts.readOnly || opts.port != 0 || opts.name != "Media" || opts.hostname != "home" || !opts.noMDNS {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+	defaults, err := parseFlags(nil, io.Discard)
+	if err != nil || defaults.port != 8080 || defaults.hostname != "relay" || len(defaults.explicit) != 0 {
+		t.Fatalf("unexpected defaults: %+v, %v", defaults, err)
+	}
+	for _, args := range [][]string{{"--pin", "123"}, {"--pin", "12a4"}, {"--pin", "１２３４"}, {"--port", "65536"}, {"--port", "-1"}} {
+		if _, err := parseFlags(args, io.Discard); err == nil {
+			t.Errorf("expected error for %v", args)
+		}
+	}
+}
+
+func TestConfigOverrides(t *testing.T) {
+	media, uploads, replacement := t.TempDir(), t.TempDir(), t.TempDir()
+	settings := filepath.Join(t.TempDir(), "relay.json")
+	cache := t.TempDir()
+	load := func(args ...string) *config.Config {
+		t.Helper()
+		opts, err := parseFlags(append([]string{"--config", settings}, args...), io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	first := load("--dir", media, "--upload-dir", uploads, "--cache-dir", cache, "--port", "8090", "--pin", "4321", "--name", "Test")
+	if first.Hostname != "relay" || len(first.Roots) != 2 || first.UploadRootID != first.Roots[1].ID {
+		t.Fatalf("initial config did not select upload root: %+v", first)
+	}
+	second := load("--port", "0")
+	if second.NodeID != first.NodeID || second.Port != 0 || second.CacheDir != cache || second.PIN != "4321" || second.NodeName != "Test" || second.UploadRootID != first.UploadRootID {
+		t.Fatalf("persisted settings were lost: %+v", second)
+	}
+	third := load("--dir", replacement, "--dir", media, "--read-only", "--pin", "")
+	if third.Port != 8090 || third.PIN != "" || !third.ReadOnly || len(third.Roots) != 2 || third.Roots[1].ID != first.Roots[0].ID || third.UploadRootID != "" {
+		t.Fatalf("unexpected overrides: %+v", third)
+	}
+	fourth := load("--read-only=false")
+	if fourth.ReadOnly || fourth.UploadRootID != fourth.Roots[0].ID {
+		t.Fatalf("default upload root was not selected: %+v", fourth)
+	}
+}
+
+func TestRunHTTP(t *testing.T) {
+	media := t.TempDir()
+	if err := os.WriteFile(filepath.Join(media, "Movie.mp4"), []byte("video"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(t.TempDir(), "relay.json")
+	opts, err := parseFlags([]string{"--dir", media, "--config", settings, "--cache-dir", t.TempDir(), "--port", "0", "--name", "Test Relay", "--no-mdns"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan string, 1)
+	done := make(chan error, 1)
+	var banner bytes.Buffer
+	go func() {
+		defer close(done)
+		done <- run(ctx, opts, &banner, func(localURL string) { ready <- localURL })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(12 * time.Second):
+			t.Error("server did not exit during cleanup")
+		}
+	})
+	var localURL string
+	select {
+	case localURL = <-ready:
+	case err := <-done:
+		var listenErr *net.OpError
+		if errors.As(err, &listenErr) && listenErr.Op == "listen" && errors.Is(err, os.ErrPermission) {
+			t.Skipf("environment prohibits opening a TCP listener: %v", err)
+		}
+		t.Fatalf("server exited before readiness: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not become ready")
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}
+	defer client.CloseIdleConnections()
+	get := func(endpoint string, dest any) {
+		t.Helper()
+		resp, err := client.Get(localURL + endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s returned %d", endpoint, resp.StatusCode)
+		}
+		if err := json.NewDecoder(resp.Body).Decode(dest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var info struct {
+		NodeName      string `json:"nodeName"`
+		Port          int    `json:"port"`
+		UploadEnabled bool   `json:"uploadEnabled"`
+		MDNSURL       string `json:"mdnsUrl"`
+	}
+	get("/api/v1/info", &info)
+	address, err := url.Parse(localURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.NodeName != "Test Relay" || strconv.Itoa(info.Port) != address.Port() || !info.UploadEnabled || info.MDNSURL != "" {
+		t.Fatalf("unexpected server info: %+v", info)
+	}
+	var snapshot library.Snapshot
+	get("/api/v1/library", &snapshot)
+	if len(snapshot.Movies) != 1 || snapshot.Movies[0].RelPath != "Movie.mp4" {
+		t.Fatalf("unexpected movies: %+v", snapshot.Movies)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(12 * time.Second):
+		t.Fatal("server did not shut down")
+	}
+	if conn, err := net.DialTimeout("tcp", address.Host, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("listener remained open after shutdown")
+	}
+	if !strings.Contains(banner.String(), "http://localhost:"+address.Port()) || !strings.Contains(banner.String(), "PIN required: false") {
+		t.Fatalf("unexpected banner: %s", banner.String())
+	}
+	persisted, err := config.LoadOrInit(settings)
+	if err != nil || persisted.Port != 8080 {
+		t.Fatalf("ephemeral port was persisted: %+v, %v", persisted, err)
+	}
+}
