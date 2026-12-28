@@ -7,3 +7,4 @@
 - Drop subfolders must already exist; the server rejects new ones.
 - With several shared folders, Drop cannot name the upload folder (`/api/v1/info` does not include `uploadRootId`).
 - Windows thumbnails are only compile-checked; ffmpeg must be installed on that PC.
+- Settings lists only devices you can see, not devices that can see you, so that access cannot be removed there.

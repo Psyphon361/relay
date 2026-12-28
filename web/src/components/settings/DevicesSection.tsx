@@ -1,6 +1,7 @@
-import { ArrowDownLeft, ArrowUpRight, ChevronRight, MonitorSmartphone, RefreshCw } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowDownLeft,ArrowUpRight, ChevronRight, MonitorSmartphone, RefreshCw } from 'lucide-react';
 import type { DiscoveredPeer, PairCodeResponse, PeerSummary } from '../../types.ts';
-import { button, card, field, primary, title } from './styles.ts';
+import { button, card, dangerButton, field, primary, title } from './styles.ts';
 
 interface DevicesSectionProps {
   busy: boolean;
@@ -20,8 +21,17 @@ interface DevicesSectionProps {
   onPair: () => void;
 }
 
+function removalEffect({ seesTheirFiles, canSeeYourFiles }: PeerSummary) {
+  const stops = !canSeeYourFiles ? 'You will stop seeing its files.'
+    : seesTheirFiles ? 'You will stop seeing its files, and it can no longer load your library.'
+    : 'It can no longer load your library.';
+  // Media links are signed for six hours and are not recalled by removal.
+  return canSeeYourFiles ? `${stops} File links it already has can keep working for up to 6 hours.` : stops;
+}
+
 export function DevicesSection({ busy, paired, discovered, peersLoading, peersError, pairCode, secondsLeft, peerUrl, enteredCode, onRefresh, onUnpair, onGenerateCode, onPeerUrlChange, onCodeChange, onPair }: DevicesSectionProps) {
   const peerBusy = busy || peersLoading;
+  const [removing, setRemoving] = useState<string | null>(null);
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -39,14 +49,30 @@ export function DevicesSection({ busy, paired, discovered, peersLoading, peersEr
         )}
         <ul className="divide-y divide-white/[0.06]">
           {paired.map(peer => (
-            <li key={peer.id} className="flex items-center gap-3 py-3">
-              <span className={`h-2 w-2 shrink-0 rounded-full ${peer.online ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm text-zinc-200">{peer.name}</p>
-                <p className="break-all font-mono text-[11px] text-zinc-500">{peer.baseUrl}</p>
-                <p className={`text-[11px] ${peer.online ? 'text-emerald-300' : 'text-zinc-500'}`}>{peer.online ? 'Online' : 'Offline'}</p>
+            <li key={peer.id} className="space-y-2 py-3">
+              <div className="flex items-center gap-3">
+                {/* Only devices we fetch from have a known online state. */}
+                <span className={`h-2 w-2 shrink-0 rounded-full ${!peer.seesTheirFiles ? 'border border-zinc-600' : peer.online ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm text-zinc-200">{peer.name}</p>
+                  {peer.baseUrl && <p className="break-all font-mono text-[11px] text-zinc-500">{peer.baseUrl}</p>}
+                  {peer.seesTheirFiles && <p className={`text-[11px] ${peer.online ? 'text-emerald-300' : 'text-zinc-500'}`}>{peer.online ? 'Online' : 'Offline'}</p>}
+                  <p className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-zinc-300">
+                    {peer.seesTheirFiles && <span className="flex items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5"><ArrowUpRight className="h-3 w-3 text-sky-400" /> You see its files</span>}
+                    {peer.canSeeYourFiles && <span className="flex items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5"><ArrowDownLeft className="h-3 w-3 text-sky-400" /> Can see your files</span>}
+                  </p>
+                </div>
+                {removing !== peer.id && <button type="button" className={button} disabled={peerBusy} aria-label={`Remove ${peer.name}`} onClick={() => setRemoving(peer.id)}>Remove</button>}
               </div>
-              <button type="button" className={button} disabled={peerBusy} aria-label={`Unpair ${peer.name}`} onClick={() => onUnpair(peer.id)}>Unpair</button>
+              {removing === peer.id && (
+                <div role="group" aria-label={`Remove ${peer.name}?`} className="space-y-2 rounded-xl border border-rose-400/20 bg-rose-400/[0.06] p-3">
+                  <p className="text-xs text-zinc-300">{removalEffect(peer)}</p>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" autoFocus className={button} onClick={() => setRemoving(null)}>Cancel</button>
+                    <button type="button" className={dangerButton} disabled={peerBusy} onClick={() => { setRemoving(null); onUnpair(peer.id); }}>Remove device</button>
+                  </div>
+                </div>
+              )}
             </li>
           ))}
         </ul>

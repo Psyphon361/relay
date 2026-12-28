@@ -44,6 +44,7 @@ export default function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [deviceFilter, setDeviceFilter] = useState('');
   const libraryRequest = useRef(0);
+  const offlineRetry = useRef<number | undefined>(undefined);
 
   const [playingItem, setPlayingItem] = useState<MediaItem | null>(null);
   const [selectedShowId, setSelectedShowId] = useState<string | null>(null);
@@ -70,6 +71,7 @@ export default function App() {
 
   const clearSession = useCallback(() => {
     libraryRequest.current++;
+    window.clearTimeout(offlineRetry.current);
     setLibrary(null);
     setDeviceFilter('');
     setPlayingItem(null);
@@ -82,8 +84,9 @@ export default function App() {
     setInfo((prev) => (prev ? { ...prev, authRequired: true, authenticated: false } : prev));
   }, []);
 
-  const loadLibraryData = useCallback(async () => {
+  const loadLibraryData = useCallback(async (isRetry = false) => {
     const request = ++libraryRequest.current;
+    window.clearTimeout(offlineRetry.current);
     setLoadError(null);
     try {
       const lib = await fetchLibrary();
@@ -94,6 +97,10 @@ export default function App() {
       );
       setSelectedShowId((prev) => lib.shows.some((show) => show.id === prev) ? prev : null);
       setLoadError(null);
+      // The server checks an offline device in the background, so look once more shortly after.
+      if (!isRetry && lib.nodes?.some((node) => !node.online)) {
+        offlineRetry.current = window.setTimeout(() => void loadLibraryData(true), 4000);
+      }
     } catch (err) {
       if (request !== libraryRequest.current) return;
       if (err instanceof ApiError && err.status === 401) {
@@ -103,6 +110,8 @@ export default function App() {
       setLoadError(err instanceof Error ? err.message : 'Failed to load library');
     }
   }, [clearSession]);
+
+  useEffect(() => () => window.clearTimeout(offlineRetry.current), []);
 
   const reloadInfo = useCallback(async () => {
     const infoData = await fetchInfo();

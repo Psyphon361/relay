@@ -47,7 +47,10 @@ type Server struct {
 	pairing        federation.PairingManager
 	peerTokens     map[string]string
 	peerTokensPath string
+	peerNames      map[string]string
 	peerOnline     map[string]bool
+	peerProbing    map[string]bool
+	probes         sync.WaitGroup
 	roots          *config.RootManager
 	indexer        *library.Indexer
 	info           InfoProvider
@@ -82,7 +85,8 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 		assets: assets, sessions: make(map[string]time.Time), attempts: make(map[string][]time.Time),
 		uploads: make(chan struct{}, 4), MaxUploadBytes: DefaultMaxUploadBytes,
 		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
-		peerTokens: make(map[string]string), peerOnline: make(map[string]bool)}
+		peerTokens: make(map[string]string), peerNames: make(map[string]string),
+		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool)}
 	rand.Read(s.secret[:])
 	return s
 }

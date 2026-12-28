@@ -898,6 +898,7 @@ func newConfiguredTestServer(t *testing.T, node, pin string) (*Server, string) {
 			s.refreshMu.Lock()
 		}
 		s.refreshMu.Unlock()
+		s.probes.Wait()
 		_ = roots.Close()
 	})
 	return s, rootDir

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,23 +17,52 @@ import (
 )
 
 type publicPeer struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	BaseURL string `json:"baseUrl"`
-	Online  bool   `json:"online"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	BaseURL    string `json:"baseUrl"`
+	Online     bool   `json:"online"`
+	SeesTheirs bool   `json:"seesTheirFiles"`
+	CanSeeOurs bool   `json:"canSeeYourFiles"`
 }
 
+// pairedPeers lists both directions: configured peers, then devices that only
+// hold a grant. It runs under mutationMu and never exposes tokens.
 func (s *Server) pairedPeers(cfg config.Config) []publicPeer {
+	// If the grants cannot be read, peerAuthenticated rejects them all too.
+	var grants, names map[string]string
+	if s.loadPeerTokens() == nil {
+		grants, names = s.peerTokens, s.peerNames
+	}
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	peers := make([]publicPeer, 0, len(cfg.Peers))
+	listed := make(map[string]bool, len(cfg.Peers))
 	for _, peer := range cfg.Peers {
-		peers = append(peers, publicPeer{peer.ID, peer.Name, peer.BaseURL, s.peerOnline[peer.ID]})
+		_, inbound := grants[peer.ID]
+		listed[peer.ID] = true
+		peers = append(peers, publicPeer{peer.ID, peer.Name, peer.BaseURL, s.peerOnline[peer.ID], true, inbound})
+	}
+	for _, id := range slices.Sorted(maps.Keys(grants)) {
+		if listed[id] {
+			continue
+		}
+		name := names[id]
+		if name == "" {
+			name = "Unknown device"
+		}
+		peers = append(peers, publicPeer{ID: id, Name: name, CanSeeOurs: true})
 	}
 	return peers
 }
 
 func (s *Server) writeAdminConfig(w http.ResponseWriter, status int) {
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	s.writeAdminConfigLocked(w, status)
+}
+
+// writeAdminConfigLocked is for handlers that already hold mutationMu.
+func (s *Server) writeAdminConfigLocked(w http.ResponseWriter, status int) {
 	cfg := s.configSnapshot()
 	writeJSON(w, status, map[string]any{
 		"nodeId": cfg.NodeID, "nodeName": cfg.NodeName, "hostname": cfg.Hostname,
@@ -106,7 +136,10 @@ func (s *Server) validateStorage(cfg *config.Config) error {
 		return err
 	}
 	if s.ConfigPath != "" {
-		return config.ValidateStorage(s.tokenPath(), cfg)
+		if err := config.ValidateStorage(s.tokenPath(), cfg); err != nil {
+			return err
+		}
+		return config.ValidateStorage(s.namesPath(), cfg)
 	}
 	return nil
 }
@@ -203,7 +236,7 @@ func (s *Server) handleAddRoot(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, "save_failed")
 		return
 	}
-	s.writeAdminConfig(w, http.StatusCreated)
+	s.writeAdminConfigLocked(w, http.StatusCreated)
 }
 
 func (s *Server) handleDeleteRoot(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +257,7 @@ func (s *Server) handleDeleteRoot(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, "save_failed")
 		return
 	}
-	s.writeAdminConfig(w, http.StatusOK)
+	s.writeAdminConfigLocked(w, http.StatusOK)
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +304,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, "save_failed")
 		return
 	}
-	s.writeAdminConfig(w, http.StatusOK)
+	s.writeAdminConfigLocked(w, http.StatusOK)
 }
 
 func (s *Server) writePeers(w http.ResponseWriter, r *http.Request, status int) {
@@ -280,7 +313,10 @@ func (s *Server) writePeers(w http.ResponseWriter, r *http.Request, status int) 
 	discovered = slices.DeleteFunc(discovered, func(peer federation.DiscoveredPeer) bool {
 		return slices.ContainsFunc(cfg.Peers, func(p config.PeerConfig) bool { return p.ID == peer.ID })
 	})
-	writeJSON(w, status, map[string]any{"paired": s.pairedPeers(cfg), "discovered": discovered})
+	s.mutationMu.Lock()
+	paired := s.pairedPeers(s.configSnapshot())
+	s.mutationMu.Unlock()
+	writeJSON(w, status, map[string]any{"paired": paired, "discovered": discovered})
 }
 
 func (s *Server) handlePairCode(w http.ResponseWriter, r *http.Request) {

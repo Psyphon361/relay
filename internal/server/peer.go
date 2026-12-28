@@ -24,10 +24,21 @@ import (
 	"relay/internal/library"
 )
 
+const peerProbeTimeout = 5 * time.Second
+
 func (s *Server) tokenPath() string {
 	path := filepath.Join(filepath.Dir(s.ConfigPath), "relay.peers.json")
 	if strings.EqualFold(filepath.Base(s.ConfigPath), "relay.peers.json") {
 		return filepath.Join(filepath.Dir(s.ConfigPath), "relay.peers.tokens.json")
+	}
+	return path
+}
+
+// namesPath is a sidecar so that relay.peers.json stays readable by older binaries.
+func (s *Server) namesPath() string {
+	path := filepath.Join(filepath.Dir(s.ConfigPath), "relay.peers.names.json")
+	if strings.EqualFold(filepath.Base(s.ConfigPath), "relay.peers.names.json") {
+		return filepath.Join(filepath.Dir(s.ConfigPath), "relay.peers.labels.json")
 	}
 	return path
 }
@@ -58,11 +69,39 @@ func (s *Server) loadPeerTokens() error {
 	if tokens == nil {
 		tokens = make(map[string]string)
 	}
-	s.peerTokens, s.peerTokensPath = tokens, path
+	// Names are only labels, so a missing or damaged file never blocks access control.
+	names := make(map[string]string)
+	if data, err := os.ReadFile(s.namesPath()); err == nil {
+		if json.Unmarshal(data, &names) != nil || names == nil {
+			names = make(map[string]string)
+		}
+	}
+	s.peerTokens, s.peerNames, s.peerTokensPath = tokens, names, path
 	return nil
 }
 
 func (s *Server) savePeerTokens(tokens map[string]string) error {
+	return s.savePeerFile(s.tokenPath(), tokens)
+}
+
+// savePeerName runs under mutationMu. An empty name removes the entry.
+// Failures are ignored: the grant itself is already saved or revoked.
+func (s *Server) savePeerName(id, name string) {
+	next := maps.Clone(s.peerNames)
+	if next == nil {
+		next = make(map[string]string)
+	}
+	if name == "" {
+		delete(next, id)
+	} else {
+		next[id] = name
+	}
+	if s.ConfigPath == "" || s.savePeerFile(s.namesPath(), next) == nil {
+		s.peerNames = next
+	}
+}
+
+func (s *Server) savePeerFile(path string, entries map[string]string) error {
 	if s.ConfigPath == "" {
 		return nil
 	}
@@ -70,7 +109,6 @@ func (s *Server) savePeerTokens(tokens map[string]string) error {
 	if err := s.validateStorage(&cfg); err != nil {
 		return err
 	}
-	path := s.tokenPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -80,7 +118,7 @@ func (s *Server) savePeerTokens(tokens map[string]string) error {
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
-	if err := json.NewEncoder(tmp).Encode(tokens); err != nil {
+	if err := json.NewEncoder(tmp).Encode(entries); err != nil {
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
@@ -100,7 +138,17 @@ func (s *Server) revokePeerToken(id string) error {
 		return err
 	}
 	s.peerTokens = next
+	s.savePeerName(id, "")
 	return nil
+}
+
+// Reject IDs that DELETE /api/v1/admin/peers/{id} could not address.
+func removablePeerID(id string) bool {
+	switch id {
+	case ".", "..", "pair", "pair-code":
+		return false
+	}
+	return strings.TrimSpace(id) != ""
 }
 
 func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
@@ -121,7 +169,7 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnauthorized, "invalid_code")
 		return
 	}
-	if strings.TrimSpace(body.PeerID) == "" || body.PeerID == cfg.NodeID || strings.TrimSpace(body.PeerName) == "" {
+	if !removablePeerID(body.PeerID) || body.PeerID == cfg.NodeID || strings.TrimSpace(body.PeerName) == "" {
 		apiError(w, http.StatusBadRequest, "invalid_peer")
 		return
 	}
@@ -145,6 +193,8 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.peerTokens = next
+	name := []rune(strings.TrimSpace(body.PeerName))
+	s.savePeerName(body.PeerID, string(name[:min(len(name), 100)]))
 	writeJSON(w, http.StatusOK, map[string]string{"nodeId": cfg.NodeID, "nodeName": cfg.NodeName, "token": token})
 }
 
@@ -307,24 +357,74 @@ func pinSnapshot(snapshot *library.Snapshot, peer config.PeerConfig) bool {
 	return true
 }
 
+// fetchPeer returns a peer's snapshot only if it is safe to merge.
+func (s *Server) fetchPeer(ctx context.Context, peer config.PeerConfig) (library.Snapshot, bool) {
+	var remote library.Snapshot
+	if err := federation.FetchPeerLibrary(ctx, s.PeerClient, peer, &remote); err != nil || remote.NodeID != peer.ID {
+		return library.Snapshot{}, false
+	}
+	if strings.TrimSpace(remote.NodeName) != "" {
+		peer.Name = remote.NodeName
+	}
+	if !pinSnapshot(&remote, peer) {
+		return library.Snapshot{}, false
+	}
+	return remote, true
+}
+
+// probePeer runs with cfgMu held. It checks an offline peer without delaying
+// any request; only success is recorded.
+func (s *Server) probePeer(peer config.PeerConfig) {
+	if s.peerProbing[peer.ID] {
+		return
+	}
+	s.peerProbing[peer.ID] = true
+	s.probes.Add(1)
+	go func() {
+		defer s.probes.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), peerProbeTimeout)
+		defer cancel()
+		_, online := s.fetchPeer(ctx, peer)
+		s.cfgMu.Lock()
+		defer s.cfgMu.Unlock()
+		delete(s.peerProbing, peer.ID)
+		if online && slices.Contains(s.cfg.Peers, peer) {
+			s.peerOnline[peer.ID] = true
+		}
+	}()
+}
+
+// forgetOfflinePeers makes the next library request wait for every peer again.
+func (s *Server) forgetOfflinePeers() {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	maps.DeleteFunc(s.peerOnline, func(_ string, online bool) bool { return !online })
+}
+
 func (s *Server) mergePeers(ctx context.Context, snapshot *library.Snapshot, peers []config.PeerConfig) {
 	type result struct {
 		snapshot library.Snapshot
 		online   bool
+		skipped  bool
 	}
 	results := make([]result, len(peers))
+	s.cfgMu.Lock()
+	for i, peer := range peers {
+		if online, known := s.peerOnline[peer.ID]; known && !online {
+			results[i].skipped = true
+			s.probePeer(peer)
+		}
+	}
+	s.cfgMu.Unlock()
 	var wait sync.WaitGroup
 	for i, peer := range peers {
+		if results[i].skipped {
+			continue
+		}
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			remote := &results[i].snapshot
-			if err := federation.FetchPeerLibrary(ctx, s.PeerClient, peer, remote); err == nil && remote.NodeID == peer.ID {
-				if strings.TrimSpace(remote.NodeName) != "" {
-					peer.Name = remote.NodeName
-				}
-				results[i].online = pinSnapshot(remote, peer)
-			}
+			results[i].snapshot, results[i].online = s.fetchPeer(ctx, peer)
 		}()
 	}
 	wait.Wait()
@@ -337,7 +437,9 @@ func (s *Server) mergePeers(ctx context.Context, snapshot *library.Snapshot, pee
 			name = result.snapshot.NodeName
 		}
 		snapshot.Nodes = append(snapshot.Nodes, library.Node{ID: peer.ID, Name: name, Online: result.online, BaseURL: peer.BaseURL})
-		if slices.Contains(s.cfg.Peers, peer) {
+		// A skipped peer is the probe's to update, and an abandoned request
+		// says nothing about whether the peer is reachable.
+		if !result.skipped && (result.online || ctx.Err() == nil) && slices.Contains(s.cfg.Peers, peer) {
 			s.peerOnline[peer.ID] = result.online
 		}
 		if !result.online {

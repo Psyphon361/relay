@@ -261,7 +261,7 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
   };
   const unpair = (id: string) => void mutate(async () => {
     setPeers(await unpairPeer(id));
-  }, 'Device unpaired.');
+  }, 'Device removed.');
   const generateCode = () => void mutate(async () => {
     setPairCode(await generatePairCode());
   }, 'Pairing code generated.', false);

@@ -57,6 +57,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, "refresh_failed")
 		return
 	}
+	s.forgetOfflinePeers()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scannedAt": run.snapshot.ScannedAt})
 }
 

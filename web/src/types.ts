@@ -115,6 +115,8 @@ export interface DiscoveredPeer {
 
 export interface PeerSummary extends DiscoveredPeer {
   online: boolean;
+  seesTheirFiles: boolean;
+  canSeeYourFiles: boolean;
 }
 
 export interface AdminConfig {
