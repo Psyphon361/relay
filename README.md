@@ -4,11 +4,13 @@ An ultra-slim, single-binary media server for your home Wi-Fi. Stream movies and
 
 ## Quick start
 
-Double-click the downloaded executable (`relay-windows-amd64.exe` on Windows or `relay-darwin-arm64` on macOS). Relay opens your browser at `http://localhost:8080` by default. On first run, select **Add media folders**, then use the visual folder picker in Settings to choose the folders you want to share. Configuration is saved for future launches. Settings and filesystem browsing are available only through the host's local loopback address.
+Double-click the downloaded executable (`relay-windows-amd64.exe` on Windows or `relay-darwin-arm64` on macOS). On macOS you can also use the app bundle built by `scripts/package-macos-app.sh` (see [Build from source](#build-from-source)). Relay opens your browser at `http://localhost:8080` by default. On first run, select **Add media folders**, then use the visual folder picker in Settings to choose the folders you want to share. Configuration is saved for future launches. Settings and filesystem browsing are available only through the host's local loopback address.
 
 If Windows Defender Firewall prompts you, allow Relay on private networks.
 
 From another device on the same Wi-Fi, scan the terminal QR code or open the printed LAN URL. Use the Share button in the web interface to display the QR code again. If mDNS is available, `http://relay.local:8080` also works with the default hostname and port.
+
+The Windows build is a GUI program with no console window, so it prints no QR code or URL. Find the connection addresses in **Settings → General** instead.
 
 ### Command-line alternative
 
@@ -33,17 +35,56 @@ chmod +x relay-darwin-arm64
 ./relay-darwin-arm64 --dir ~/Movies --dir ~/Photos
 ```
 
+## Settings
+
+Open Settings from the web interface on the host's own browser (`http://localhost:8080`). Settings is not available from other devices.
+
+- **Library**: add and remove shared folders with the folder browser, or enter a path. Choose the upload folder that receives Drop files, or disable uploads.
+- **General**: change the host name, toggle read-only mode, set or clear the access PIN, copy the connection addresses for other devices, and stop the server (**Stop Relay Server**).
+- **Devices**: generate a pairing code, or pair with another Relay host. See [Federate Mac and Windows libraries](#federate-mac-and-windows-libraries).
+
+## Library and Drop
+
+Relay rescans the shared folders when the library is loaded, so files added or deleted on disk appear without a restart. The Refresh button forces a scan at any time.
+
+Partial downloads (`.part`, `.crdownload`, `.partial`, `.download`, `.tmp` and similar), `.nfo` files, `Thumbs.db` and `desktop.ini` are hidden from the library.
+
+Drop uploads go to the upload folder. Missing subfolders in the upload path are created.
+
+## Thumbnails
+
+Photos get thumbnails automatically. Video thumbnails need ffmpeg:
+
+- macOS: `brew install ffmpeg`
+- Windows: `winget install Gyan.FFmpeg`
+
+Relay also finds ffmpeg when it is not on `PATH`, including Homebrew, MacPorts, WinGet, Chocolatey and Scoop locations. Installing ffmpeg while Relay is running takes effect without a restart.
+
+Each computer makes thumbnails for its own files. Thumbnails for files on a paired device come from that device.
+
+HEIC and AVIF photos are converted with `sips` on macOS. Elsewhere they need a recent ffmpeg.
+
 ## Playback and subtitles
 
-For formats such as MKV and HEVC that your browser cannot play, use the player's VLC or IINA option, or copy its stream URL into a compatible media player. Relay streams the original files without transcoding.
+Whether MKV and HEVC play depends on the browser. When Relay expects a file to fail in the current browser, the player says so and suggests an external player. Relay streams the original files without transcoding.
+
+The player offers these external options:
+
+- Desktop: **VLC playlist (.m3u)**, which downloads a one-entry playlist to open in VLC.
+- iOS and Android: **Open in VLC**, which opens the stream link in VLC.
+- macOS: **Open in IINA**, in addition to the VLC playlist.
+
+You can also copy the stream URL into a compatible media player.
 
 Place `.srt` or `.vtt` subtitle files beside their matching videos (for example, `Movie.mp4` and `Movie.en.srt`). Relay detects these automatically. Choose a subtitle track from the player's **CC** picker.
 
 ## Federate Mac and Windows libraries
 
-Run Relay on both computers connected to the same Wi-Fi and open **Settings → Devices** on each host's localhost page. Generate a six-digit pairing code on the host whose library you want to add. On the other host, select the automatically discovered device (or enter its LAN URL), then enter the code within five minutes.
+Run Relay on both computers connected to the same Wi-Fi and open **Settings → Devices** on each host's localhost page. Pairing is one-way: the host that shows the code shares its files with the host that types it. Generate a six-digit pairing code on the host whose library you want to share. On the other host, select the automatically discovered device (or enter its LAN URL), then enter the code within five minutes.
 
-The library merges media from the local computer and paired devices, with host badges and a device filter. Playback streams directly from the host storing the file over your LAN. Repeat the pairing in the opposite direction if you want the merged library available on both hosts.
+The library merges media from the local computer and paired devices, with host badges and a device filter. Playback streams directly from the host storing the file over your LAN. To share in both directions, pair again in the opposite direction.
+
+**Devices** lists the paired devices in both directions. Removing a device revokes its access to this host's files and removes this host's connection to it.
 
 ## Options
 
@@ -65,14 +106,19 @@ Configuration is saved between runs. Supplying `--dir` replaces the configured s
 
 Relay serves plain HTTP on your LAN. Use it on trusted home networks with devices you trust, and avoid forwarding its port to the internet. The optional PIN restricts access but HTTP traffic is unencrypted.
 
+## Known issues
+
+See [docs/known-issues.md](docs/known-issues.md).
+
 ## Native Windows verification
 
 Cross-compilation verifies buildability. Run these checks on a Windows machine to verify networking and uploads in practice.
 
 - Start the Windows binary and allow its inbound traffic on private networks in Windows Defender Firewall.
-- On a second device connected to the same Wi-Fi, open the printed LAN URL and check that the library loads and videos play and seek.
-- Open the printed `.local` mDNS URL on the second device. Use the LAN IP URL if local name resolution is unavailable.
+- On a second device connected to the same Wi-Fi, open a connection address from **Settings → General** and check that the library loads and videos play and seek.
+- Open the `.local` mDNS address shown in **Settings → General** on the second device. Use the LAN IP address if local name resolution is unavailable.
 - Try uploading a file through Drop, then check that it appears in the upload directory. Restart with `--read-only` and verify that Drop is unavailable.
+- Stop the server from **Settings → General** and check that the process exits.
 
 ## Build from source
 
@@ -85,4 +131,20 @@ cd ..
 ./scripts/build.sh
 ```
 
-The script builds the embedded frontend and produces the stripped, CGO-free executables `dist/relay-darwin-arm64` and `dist/relay-windows-amd64.exe`.
+The script builds the embedded frontend and produces the stripped, CGO-free executables `dist/relay-darwin-arm64` and `dist/relay-windows-amd64.exe`. The Windows executable is a GUI build.
+
+### macOS app
+
+`scripts/package-macos-app.sh` packages `dist/relay-darwin-arm64` into `dist/Relay.app`. The app starts `relay-server` on port 8080 with the default configuration, logs to `~/Library/Logs/Relay.log`, and opens the browser. If Relay is already running, it only opens the browser.
+
+```sh
+./scripts/package-macos-app.sh [--rebuild] [--icon path] [--install]
+```
+
+- `--rebuild`: run `scripts/build.sh` first. Without it, the script builds only when `dist/relay-darwin-arm64` is missing.
+- `--icon path`: use another image for the app icon (default `assets/relay-icon.png`).
+- `--install`: replace `/Applications/Relay.app` with the new bundle.
+
+## License
+
+Relay is released under the [MIT License](LICENSE).
