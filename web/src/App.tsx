@@ -497,8 +497,7 @@ export default function App() {
 
             {activeTab === 'drop' && !info.readOnly && info.uploadEnabled && (
               <DropView
-                // Info omits the upload root id, so the target is only certain with one folder.
-                targetFolder={info.roots?.length === 1 ? info.roots[0].name : undefined}
+                targetFolder={info.roots?.find((root) => root.id === info.uploadRootId)?.name}
                 onUploadComplete={() => {
                   showToast('ok', 'Upload complete — refreshing library');
                   void handleRefresh();

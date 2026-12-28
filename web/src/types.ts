@@ -17,6 +17,8 @@ export interface InfoResponse {
   authenticated: boolean;
   readOnly: boolean;
   uploadEnabled: boolean;
+  /** Omitted when uploads are disabled. */
+  uploadRootId?: string;
   roots: RootInfo[];
   isLocalHost?: boolean;
 }

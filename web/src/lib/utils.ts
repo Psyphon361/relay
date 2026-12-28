@@ -48,6 +48,13 @@ const platform = typeof navigator === 'undefined' ? '' : navigator.platform;
 /** macOS only: iPadOS also reports "MacIntel", but has touch points. */
 export const isMacOS = platform.startsWith('Mac') && navigator.maxTouchPoints <= 1;
 
+const userAgent = typeof navigator === 'undefined' ? '' : navigator.userAgent;
+
+export const isIOS =
+  /iPad|iPhone|iPod/.test(userAgent) || (platform.startsWith('Mac') && navigator.maxTouchPoints > 1);
+
+export const isAndroid = /Android/.test(userAgent);
+
 export const searchShortcut = /^(Mac|iPhone|iPad)/.test(platform) ? '⌘K' : 'Ctrl K';
 
 /** External players worth naming on this platform. */
@@ -61,8 +68,25 @@ export function getAbsoluteUrl(pathOrUrl: string): string {
   }
 }
 
+/** Mobile only: desktop VLC on macOS and Windows registers no URL scheme. */
 export function buildVlcUrl(absoluteUrl: string): string {
-  return `vlc://${absoluteUrl}`;
+  return isIOS
+    ? `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(absoluteUrl)}`
+    : `vlc://${absoluteUrl}`;
+}
+
+/** Saves a one-entry .m3u playlist for a desktop player to open. */
+export function downloadPlaylist(title: string, absoluteUrl: string): void {
+  const line = (value: string) => value.replace(/[\r\n]+/g, ' ').trim();
+  const content = `#EXTM3U\n#EXTINF:-1,${line(title)}\n${line(absoluteUrl)}\n`;
+  const href = URL.createObjectURL(new Blob([content], { type: 'audio/x-mpegurl' }));
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = `${line(title).replace(/[/\\:<>"|?*]/g, '_') || 'video'}.m3u`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(href), 10000);
 }
 
 export function buildIinaUrl(absoluteUrl: string): string {

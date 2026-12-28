@@ -80,7 +80,7 @@ export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
       } else if (err instanceof ApiError && err.code === 'read_only') {
         setError('Uploads are disabled because Relay is running in read-only mode.');
       } else if (err instanceof ApiError && err.code === 'invalid_path') {
-        setError('That subfolder does not exist on the host. Create it there first, or leave the field empty.');
+        setError('That subfolder name cannot be used. Check it for hidden names or special characters, or leave the field empty.');
       } else if (err instanceof Error) {
         setError(err.message);
       } else {
@@ -137,7 +137,7 @@ export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
           value={subdir}
           disabled={Boolean(activeUpload)}
           onChange={(e) => setSubdir(e.target.value)}
-          placeholder="Existing subfolder (optional)"
+          placeholder="Subfolder, created if missing (optional)"
           className="w-full bg-transparent text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50"
         />
       </div>

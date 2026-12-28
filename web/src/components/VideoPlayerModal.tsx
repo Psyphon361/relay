@@ -17,12 +17,15 @@ import {
   buildIinaUrl,
   buildVlcUrl,
   copyText,
+  downloadPlaylist,
   externalPlayers,
   formatBytes,
   formatDuration,
   formatEpisodeCode,
   getAbsoluteUrl,
   getCodecWarning,
+  isAndroid,
+  isIOS,
   isMacOS,
   normalizeExt,
 } from '../lib/utils.ts';
@@ -37,6 +40,9 @@ interface VideoPlayerModalProps {
   onFileGone: () => void;
   onUnreachable: () => void;
 }
+
+const vlcButtonClass =
+  'flex items-center justify-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-xs font-medium whitespace-nowrap text-zinc-100 transition-colors hover:border-orange-400/40 hover:bg-orange-500/15 hover:text-orange-100';
 
 // Once dismissed, the codec notice stays hidden until the page is reloaded.
 let codecNoticeDismissed = false;
@@ -405,13 +411,22 @@ export function VideoPlayerModal({
                 </select>
               </label>
             )}
-            <a
-              href={vlcUrl}
-              className="flex items-center justify-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-xs font-medium whitespace-nowrap text-zinc-100 transition-colors hover:border-orange-400/40 hover:bg-orange-500/15 hover:text-orange-100"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              <span>Open in VLC</span>
-            </a>
+            {isIOS || isAndroid ? (
+              <a href={vlcUrl} className={vlcButtonClass}>
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Open in VLC</span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => downloadPlaylist(epCode ? `${epCode} ${title}` : title, externalAbsUrl)}
+                title="Downloads a small playlist file. Open it with VLC."
+                className={vlcButtonClass}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>VLC playlist (.m3u)</span>
+              </button>
+            )}
 
             {isMacOS && (
               <a

@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -26,6 +28,10 @@ type stagedUpload struct {
 const (
 	maxUploadFiles = 64
 	maxUploadParts = 128
+
+	maxUploadSubdirDepth = 16
+	maxUploadSubdirBytes = 1024
+	maxUploadNameBytes   = 255
 )
 
 type uploadedFile struct {
@@ -100,28 +106,108 @@ func uploadReadError(w http.ResponseWriter, err error) {
 	apiError(w, http.StatusBadRequest, "invalid_upload")
 }
 
-func openUploadTarget(root *os.Root, subdir string) (*os.Root, string, error) {
+type createdDir struct {
+	path string
+	info fs.FileInfo
+}
+
+// checkUploadSubdir validates a destination without creating anything. Its
+// existing components must be real directories; the rest may be missing.
+func checkUploadSubdir(root *os.Root, subdir string) (string, error) {
 	canonical, valid := visiblePath(subdir)
-	if !valid {
-		return nil, "", os.ErrInvalid
-	}
-	info, err := lstatVisiblePath(root, canonical)
-	if err != nil || !info.IsDir() {
-		return nil, "", os.ErrInvalid
+	if !valid || len(canonical) > maxUploadSubdirBytes {
+		return "", os.ErrInvalid
 	}
 	if canonical == "" {
-		return root, canonical, nil
+		return "", nil
+	}
+	components := strings.Split(canonical, "/")
+	if len(components) > maxUploadSubdirDepth {
+		return "", os.ErrInvalid
+	}
+	// Checked up front: a name below a missing folder would only fail at Mkdir.
+	for _, component := range components {
+		if len(component) > maxUploadNameBytes {
+			return "", os.ErrInvalid
+		}
+	}
+	current := ""
+	for _, component := range components {
+		current = filepath.Join(current, component)
+		info, err := root.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil || !info.IsDir() {
+			return "", os.ErrInvalid
+		}
+	}
+	return canonical, nil
+}
+
+// makeUploadDirs creates the missing directories of a checked path one at a
+// time, never through a symlink. It returns those it created, even on failure.
+func makeUploadDirs(root *os.Root, canonical string) ([]createdDir, error) {
+	var created []createdDir
+	if canonical == "" {
+		return nil, nil
+	}
+	current := ""
+	for _, component := range strings.Split(canonical, "/") {
+		current = filepath.Join(current, component)
+		info, err := root.Lstat(current)
+		made := false
+		if errors.Is(err, os.ErrNotExist) {
+			err = root.Mkdir(current, 0755)
+			// A concurrent upload may create it first; it is then not ours to remove.
+			if err != nil && !errors.Is(err, os.ErrExist) {
+				return created, err
+			}
+			made = err == nil
+			info, err = root.Lstat(current)
+		}
+		if err != nil {
+			return created, err
+		}
+		if !info.IsDir() {
+			return created, os.ErrInvalid
+		}
+		if made {
+			created = append(created, createdDir{current, info})
+		}
+	}
+	return created, nil
+}
+
+// removeUploadDirs removes, deepest first, the directories that are still the
+// ones created and still empty.
+func removeUploadDirs(root *os.Root, created []createdDir) {
+	for i := len(created) - 1; i >= 0; i-- {
+		info, err := root.Lstat(created[i].path)
+		if err == nil && os.SameFile(info, created[i].info) {
+			_ = root.Remove(created[i].path)
+		}
+	}
+}
+
+func openUploadTarget(root *os.Root, canonical string) (*os.Root, error) {
+	info, err := lstatVisiblePath(root, canonical)
+	if err != nil || !info.IsDir() {
+		return nil, os.ErrInvalid
+	}
+	if canonical == "" {
+		return root, nil
 	}
 	target, err := root.OpenRoot(localPath(canonical))
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	opened, err := target.Stat(".")
 	if err != nil || !os.SameFile(info, opened) {
 		_ = target.Close()
-		return nil, "", os.ErrInvalid
+		return nil, os.ErrInvalid
 	}
-	return target, canonical, nil
+	return target, nil
 }
 
 // copyUpload creates a fresh file without replacing an existing entry.
@@ -228,6 +314,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	var target *os.Root
 	var canonical string
 	var staged []stagedUpload
+	var created []createdDir
+	uploaded := []uploadedFile{}
 	defer func() {
 		for _, item := range staged {
 			if item.stage != "" {
@@ -237,16 +325,36 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		if target != nil && target != root {
 			_ = target.Close()
 		}
+		if len(uploaded) == 0 {
+			removeUploadDirs(root, created)
+		}
 	}()
-	validateTarget := func() bool {
-		target, canonical, err = openUploadTarget(root, subdir)
+	checkSubdir := func() bool {
+		canonical, err = checkUploadSubdir(root, subdir)
 		if err != nil {
 			apiError(w, http.StatusBadRequest, "invalid_path")
 			return false
 		}
 		return true
 	}
-	if subdirSet && !validateTarget() {
+	// Folders are made only once there is a valid file to put in them.
+	openTarget := func() bool {
+		made, err := makeUploadDirs(root, canonical)
+		created = append(created, made...)
+		if err == nil {
+			target, err = openUploadTarget(root, canonical)
+		}
+		if errors.Is(err, os.ErrInvalid) {
+			apiError(w, http.StatusBadRequest, "invalid_path")
+			return false
+		}
+		if err != nil {
+			apiError(w, http.StatusInternalServerError, "upload_failed")
+			return false
+		}
+		return true
+	}
+	if subdirSet && !checkSubdir() {
 		return
 	}
 	for partCount := 0; ; partCount++ {
@@ -273,7 +381,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			subdir, subdirSet = string(data), true
-			if target == nil && !validateTarget() {
+			if target == nil && !checkSubdir() {
 				return
 			}
 			continue
@@ -287,6 +395,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		name, nameErr := config.SanitizeFilename(params["filename"])
 		if err != nil || nameErr != nil || strings.HasPrefix(name, ".") {
 			apiError(w, http.StatusBadRequest, "invalid_filename")
+			return
+		}
+		if subdirSet && target == nil && !openTarget() {
 			return
 		}
 		stageRoot := target
@@ -320,7 +431,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "invalid_upload")
 		return
 	}
-	if target == nil && !validateTarget() {
+	// Only reached without a target when no subdir preceded the files.
+	if target == nil && ((!subdirSet && !checkSubdir()) || !openTarget()) {
 		return
 	}
 	info, err := lstatVisiblePath(root, canonical)
@@ -345,7 +457,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		staged[i].root, staged[i].stage = target, stage
 	}
-	uploaded := []uploadedFile{}
 	defer func() {
 		if len(uploaded) > 0 {
 			s.refreshAsync()
