@@ -2,6 +2,25 @@
 
 An ultra-slim, single-binary media server for your home Wi-Fi. Stream movies and TV shows, browse a photo gallery, and send files back to your computer with Drop. The browser interface is embedded in the executable.
 
+## Screenshots
+
+![Library view](docs/screenshots/library.jpg)
+
+The library shown here is made-up demo content.
+
+*Library: browse shared movies and folders.*
+
+<p>
+  <img src="docs/screenshots/shows.jpg" alt="TV shows view" width="48%">
+  <img src="docs/screenshots/settings.jpg" alt="Settings view" width="48%">
+</p>
+
+*Shows (left) and Settings (right).*
+
+<img src="docs/screenshots/phone.jpg" alt="Relay on a phone" width="300">
+
+*Relay on a phone.*
+
 ## Quick start
 
 Double-click the downloaded executable (`relay-windows-amd64.exe` on Windows or `relay-darwin-arm64` on macOS). On macOS you can also use the app bundle built by `scripts/package-macos-app.sh` (see [Build from source](#build-from-source)). Relay opens your browser at `http://localhost:8080` by default. On first run, select **Add media folders**, then use the visual folder picker in Settings to choose the folders you want to share. Configuration is saved for future launches. Settings and filesystem browsing are available only through the host's local loopback address.
