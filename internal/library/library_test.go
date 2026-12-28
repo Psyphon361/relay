@@ -136,6 +136,26 @@ func TestIndexClassification(t *testing.T) {
 	}
 }
 
+func TestIncompleteAndClutterFilesAreSkipped(t *testing.T) {
+	index, _, _ := fixture(t, "",
+		"movie.mkv.part", "a.CRDOWNLOAD", "b.partial", "c.download", "d.!ut", "e.!qB", "f.tmp",
+		"Film/Film.nfo", "Film/Thumbs.db", "Film/Desktop.INI",
+		"notes.txt", "library.db", "settings.ini",
+	)
+	snapshot, err := index.Refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{}
+	for _, item := range snapshot.Other {
+		names = append(names, item.Name)
+	}
+	want := []string{"library.db", "notes.txt", "settings.ini"}
+	if !reflect.DeepEqual(names, want) || len(snapshot.Movies) != 0 {
+		t.Fatalf("listed %v and %d movies", names, len(snapshot.Movies))
+	}
+}
+
 func TestRefreshPreservesSnapshots(t *testing.T) {
 	index, roots, dir := fixture(t, "1234", "video.mp4")
 	initial, err := json.Marshal(index.Snapshot())

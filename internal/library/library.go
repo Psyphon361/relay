@@ -273,7 +273,7 @@ func (i *Indexer) scanRoot(ctx context.Context, cfg *scanConfig, expectedRoot co
 			}
 			return nil
 		}
-		if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
+		if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || isIgnoredFile(entry.Name()) {
 			return nil
 		}
 		info, err := entry.Info()
@@ -341,6 +341,16 @@ func (i *Indexer) scanRoot(ctx context.Context, cfg *scanConfig, expectedRoot co
 		group.show.EpisodeCount++
 	}
 	return nil
+}
+
+// isIgnoredFile reports incomplete downloads and clutter that are never listed.
+func isIgnoredFile(name string) bool {
+	name = strings.ToLower(name)
+	switch path.Ext(name) {
+	case ".part", ".crdownload", ".partial", ".download", ".!ut", ".!qb", ".tmp", ".nfo":
+		return true
+	}
+	return name == "thumbs.db" || name == "desktop.ini"
 }
 
 // Match against complete relative basenames, including the directory, and

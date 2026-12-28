@@ -39,6 +39,7 @@ type Generator struct {
 	initErr      error
 	workers      chan struct{}
 	videoWorkers chan struct{}
+	heifWorkers  chan struct{}
 	cacheMu      sync.Mutex
 
 	videoMu     sync.Mutex // guards foundFFmpeg, failed and failedOrder
@@ -49,6 +50,7 @@ type Generator struct {
 	// Replaced by tests; zero values select the defaults.
 	candidates     func() []string
 	attemptTimeout time.Duration
+	sipsPath       string
 }
 
 func (g *Generator) initialize() {
@@ -69,6 +71,7 @@ func (g *Generator) initialize() {
 	}
 	g.workers = make(chan struct{}, g.MaxWorkers)
 	g.videoWorkers = make(chan struct{}, videoWorkerLimit)
+	g.heifWorkers = make(chan struct{}, heifWorkerLimit)
 	g.initErr = os.MkdirAll(g.CacheDir, 0700)
 }
 
@@ -79,9 +82,11 @@ func (g *Generator) GetThumbnail(ctx context.Context, root *os.Root, rootID, rel
 		return nil, err
 	}
 	ext := strings.ToLower(filepath.Ext(relPath))
-	var video bool
+	var video, heif bool
 	switch ext {
 	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp":
+	case ".heic", ".heif", ".avif":
+		heif = true
 	case ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts", ".m2ts":
 		video = true
 	default:
@@ -113,12 +118,15 @@ func (g *Generator) GetThumbnail(ctx context.Context, root *os.Root, rootID, rel
 		return data, err
 	}
 	workers := g.workers
-	if video {
+	if video || heif {
 		if g.hasFailed(key) {
 			return nil, ErrUnsupported
 		}
-		// Slow video extractions have their own limit so photos are not starved.
+		// Slow external tools have their own limits so photos are not starved.
 		workers = g.videoWorkers
+		if heif {
+			workers = g.heifWorkers
+		}
 	}
 	select {
 	case workers <- struct{}{}:
@@ -134,16 +142,28 @@ func (g *Generator) GetThumbnail(ctx context.Context, root *os.Root, rootID, rel
 	}
 	var img image.Image
 	orientation := 1
-	if video {
+	if video || heif {
 		if g.hasFailed(key) {
 			return nil, ErrUnsupported
+		}
+		var width, height int
+		if heif {
+			// Also keeps other formats under these names away from the tools.
+			var ok bool
+			if width, height, ok = heifSize(file); !ok {
+				return nil, ErrUnsupported
+			}
 		}
 		path, pathErr := confinedPath(root.Name(), relPath, info)
 		if pathErr != nil {
 			return nil, pathErr
 		}
 		var remember bool
-		img, remember, err = g.videoFrame(ctx, path)
+		if heif {
+			img, orientation, remember, err = g.heifImage(ctx, path, width, height)
+		} else {
+			img, remember, err = g.videoFrame(ctx, path)
+		}
 		if remember {
 			g.rememberFailure(key)
 		}

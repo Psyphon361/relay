@@ -35,6 +35,8 @@ export function PhotosView({
 }: PhotosViewProps) {
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string>('__all__');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  // Photo whose original the browser could not display, e.g. HEIC.
+  const [failedPhotoId, setFailedPhotoId] = useState<string | null>(null);
 
   const filteredPhotos = useMemo(() => {
     if (selectedAlbumKey === '__all__') return photos;
@@ -103,6 +105,7 @@ export function PhotosView({
 
   const activePhoto =
     lightboxIndex !== null ? filteredPhotos[lightboxIndex] ?? null : null;
+  const previewOnly = activePhoto !== null && activePhoto.id === failedPhotoId;
 
   return (
     <div className="space-y-8">
@@ -320,11 +323,17 @@ export function PhotosView({
             {/* Image area */}
             <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-2 sm:p-8">
               <img
-                key={activePhoto.id}
-                src={activePhoto.streamUrl}
+                key={`${activePhoto.id}:${previewOnly}`}
+                src={previewOnly ? activePhoto.thumbUrl : activePhoto.streamUrl}
                 alt={activePhoto.name}
+                onError={previewOnly ? undefined : () => setFailedPhotoId(activePhoto.id)}
                 className="max-h-full max-w-full rounded-lg object-contain shadow-2xl select-none"
               />
+              {previewOnly && (
+                <p className="pointer-events-none absolute bottom-3 left-1/2 w-max max-w-[90%] -translate-x-1/2 rounded-full border border-white/15 bg-black/70 px-3 py-1 text-center text-[11px] text-zinc-300 backdrop-blur-md">
+                  Preview only, download for the original
+                </p>
+              )}
 
               {filteredPhotos.length > 1 && (
                 <>
