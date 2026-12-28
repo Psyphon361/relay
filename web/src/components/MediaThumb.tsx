@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { File, Film, Image as ImageIcon, Tv } from 'lucide-react';
-import { formatBytes, normalizeExt } from '../lib/utils.ts';
+import { parseReleaseName } from '../lib/titles.ts';
 
 interface MediaThumbProps {
   src?: string;
@@ -14,22 +14,39 @@ interface MediaThumbProps {
   compact?: boolean;
 }
 
+function titleInitials(name: string): string {
+  return parseReleaseName(name)
+    .title.split(/[\s._-]+/)
+    .map((word) => word.replace(/[^\p{L}\p{N}]/gu, ''))
+    .filter(Boolean)
+    // Numbers stay whole so "Episode 1" and "Episode 12" differ.
+    .map((word) => (/^\d+$/.test(word) ? word : Array.from(word)[0]))
+    .slice(0, 2)
+    .join('')
+    .toUpperCase();
+}
+
+function titleHue(name: string): number {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  return hash % 360;
+}
+
 export function MediaThumb({
   src,
   alt,
-  ext,
-  size,
   kind = 'video',
   className = '',
   imgClassName = '',
   aspectClass = 'aspect-video',
   compact = false,
 }: MediaThumbProps) {
-  const [failed, setFailed] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  // Tracked per source, so a new src starts loading afresh.
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
 
-  const showFallback = !src || failed;
-  const extLabel = ext ? normalizeExt(ext) : '';
+  const showFallback = !src || failedSrc === src;
+  const loaded = loadedSrc === src;
 
   const Icon =
     kind === 'photo'
@@ -40,59 +57,55 @@ export function MediaThumb({
           ? Film
           : File;
 
+  // Camera-style photo and file names make meaningless initials.
+  const initials = kind === 'video' || kind === 'show' ? titleInitials(alt) : '';
+  const hue = titleHue(alt);
+
   return (
     <div
       className={`relative overflow-hidden bg-gradient-to-br from-[#16161b] via-[#101014] to-[#0b0b0e] ${aspectClass} ${className}`}
     >
+      {!showFallback && !loaded && (
+        <div aria-hidden="true" className="relay-shimmer absolute inset-0" />
+      )}
+
       {!showFallback && (
         <img
+          key={src}
           src={src}
           alt={alt}
           loading="lazy"
           decoding="async"
-          onLoad={() => setLoaded(true)}
-          onError={() => setFailed(true)}
-          className={`h-full w-full object-cover transition-all duration-300 ${
+          onLoad={() => setLoadedSrc(src)}
+          onError={() => setFailedSrc(src)}
+          className={`relative h-full w-full object-cover transition-all duration-300 ${
             loaded ? 'opacity-100' : 'opacity-0'
           } ${imgClassName}`}
         />
       )}
 
       {showFallback && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center p-3 text-center select-none">
-          {/* Subtle grid hairline texture */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 opacity-[0.06]"
-            style={{
-              backgroundImage:
-                'linear-gradient(to right, rgba(255,255,255,0.6) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.6) 1px, transparent 1px)',
-              backgroundSize: '20px 20px',
-            }}
-          />
-          <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_35%,rgba(56,189,248,0.09),transparent_62%)]" />
-
-          <div
-            className={`relative flex items-center justify-center rounded-xl border border-white/10 bg-white/[0.03] text-zinc-400 shadow-inner ${
-              compact ? 'h-8 w-8' : 'mb-2.5 h-11 w-11'
-            }`}
-          >
-            <Icon className={compact ? 'h-4 w-4' : 'h-5 w-5'} strokeWidth={1.6} />
-          </div>
-
-          {!compact && (extLabel || size != null) && (
-            <div className="relative flex flex-wrap items-center justify-center gap-1.5">
-              {extLabel && (
-                <span className="rounded-md border border-white/10 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wider text-zinc-300">
-                  {extLabel}
-                </span>
-              )}
-              {size != null && size > 0 && (
-                <span className="font-mono text-[10px] text-zinc-500">
-                  {formatBytes(size)}
-                </span>
-              )}
-            </div>
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 select-none"
+          style={{
+            backgroundImage: `radial-gradient(120% 90% at 20% 0%, hsl(${hue} 55% 42% / 0.38), transparent 70%), radial-gradient(100% 80% at 90% 100%, hsl(${(hue + 50) % 360} 50% 36% / 0.24), transparent 70%)`,
+          }}
+        >
+          {initials ? (
+            <>
+              <span
+                className={`font-semibold tracking-tight text-white/75 ${compact ? 'text-base' : 'text-3xl sm:text-4xl'}`}
+              >
+                {initials}
+              </span>
+              {!compact && <Icon className="h-3.5 w-3.5 text-white/30" strokeWidth={1.6} />}
+            </>
+          ) : (
+            <Icon
+              className={`text-white/45 ${compact ? 'h-4 w-4' : 'h-6 w-6'}`}
+              strokeWidth={1.6}
+            />
           )}
         </div>
       )}

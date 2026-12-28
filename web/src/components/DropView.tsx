@@ -13,6 +13,8 @@ import type { UploadResultFile } from '../types.ts';
 
 interface DropViewProps {
   onUploadComplete: () => void;
+  /** Host folder name, when it is known. */
+  targetFolder?: string;
 }
 
 interface ActiveUpload {
@@ -24,7 +26,7 @@ interface ActiveUpload {
   bytesPerSec: number;
 }
 
-export function DropView({ onUploadComplete }: DropViewProps) {
+export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const uploadHandleRef = useRef<UploadHandle | null>(null);
 
@@ -77,6 +79,8 @@ export function DropView({ onUploadComplete }: DropViewProps) {
         setError('Upload cancelled.');
       } else if (err instanceof ApiError && err.code === 'read_only') {
         setError('Uploads are disabled because Relay is running in read-only mode.');
+      } else if (err instanceof ApiError && err.code === 'invalid_path') {
+        setError('That subfolder does not exist on the host. Create it there first, or leave the field empty.');
       } else if (err instanceof Error) {
         setError(err.message);
       } else {
@@ -114,6 +118,15 @@ export function DropView({ onUploadComplete }: DropViewProps) {
         <p className="mt-1 text-sm text-zinc-400">
           Send files straight to your host over the local network at full LAN speed.
         </p>
+        {targetFolder && (
+          <p className="mt-1 text-xs break-words text-zinc-500">
+            Uploads land in{' '}
+            <span className="font-medium text-zinc-300">
+              {targetFolder}
+              {subdir.trim() && `/${subdir.trim().replace(/^\/+|\/+$/g, '')}`}
+            </span>
+          </p>
+        )}
       </div>
 
       {/* Optional Subdirectory */}
@@ -124,7 +137,7 @@ export function DropView({ onUploadComplete }: DropViewProps) {
           value={subdir}
           disabled={Boolean(activeUpload)}
           onChange={(e) => setSubdir(e.target.value)}
-          placeholder="Optional subfolder (e.g. Trips/Goa)"
+          placeholder="Existing subfolder (optional)"
           className="w-full bg-transparent text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50"
         />
       </div>
@@ -145,7 +158,7 @@ export function DropView({ onUploadComplete }: DropViewProps) {
             inputRef.current?.click();
           }
         }}
-        className={`relative flex flex-col items-center justify-center rounded-3xl border border-dashed px-6 py-16 text-center transition-all duration-200 select-none ${
+        className={`relative flex flex-col items-center justify-center rounded-3xl border border-dashed px-6 py-12 text-center transition-all duration-200 select-none focus-visible:outline-2 focus-visible:outline-sky-400 sm:py-16 ${
           activeUpload
             ? 'cursor-default border-white/[0.1] bg-[#111114]/70'
             : dragging
@@ -177,11 +190,16 @@ export function DropView({ onUploadComplete }: DropViewProps) {
         </div>
 
         <p className="text-[15px] font-medium text-zinc-100">
-          {dragging ? 'Release to upload' : 'Drop files here or click to browse'}
+          {dragging ? (
+            'Release to upload'
+          ) : (
+            <>
+              <span className="sm:hidden">Tap to choose files</span>
+              <span className="hidden sm:inline">Drop files here or click to browse</span>
+            </>
+          )}
         </p>
-        <p className="mt-1.5 text-xs text-zinc-500">
-          Supports multiple files · streamed directly with zero memory buffering
-        </p>
+        <p className="mt-1.5 text-xs text-zinc-500">You can select several files at once</p>
       </div>
 
       {/* Active Upload Progress */}

@@ -82,6 +82,66 @@
   scrollbar-width: none;
 }
 
+/* Loading placeholder sweep for thumbnails and skeleton cards */
+.relay-shimmer {
+  background-color: rgba(255, 255, 255, 0.04);
+  background-image: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, 0.07) 50%, transparent 70%);
+  background-size: 200% 100%;
+  animation: relayShimmer 1.4s linear infinite;
+}
+
+@keyframes relayShimmer {
+  from {
+    background-position: 150% 0;
+  }
+  to {
+    background-position: -50% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .relay-shimmer {
+    animation: none;
+  }
+}
+
+/* Shared card grid for movies, shows and their loading skeletons */
+.relay-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+@media (min-width: 40rem) {
+  .relay-card-grid {
+    gap: 1rem;
+  }
+}
+
+@media (min-width: 48rem) {
+  .relay-card-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 72rem) {
+  .relay-card-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 96rem) {
+  .relay-card-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 120rem) {
+  .relay-card-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
 @keyframes relayFadeIn {
   from {
     opacity: 0;

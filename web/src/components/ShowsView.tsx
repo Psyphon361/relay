@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Download, Play, Tv, X } from 'lucide-react';
+import { Download, FolderPlus, Play, Tv, X } from 'lucide-react';
 import { getProgressPercent } from '../lib/progress.ts';
+import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
 import { formatBytes, formatDuration, formatEpisodeCode, normalizeExt } from '../lib/utils.ts';
 import type { MediaItem, PlaybackProgress, Show } from '../types.ts';
 import { MediaThumb } from './MediaThumb.tsx';
@@ -13,6 +14,7 @@ interface ShowsViewProps {
   onPlay: (item: MediaItem) => void;
   selectedShowId: string | null;
   onSelectShow: (showId: string | null) => void;
+  onAddFolders?: () => void;
 }
 
 export function ShowsView({
@@ -22,8 +24,10 @@ export function ShowsView({
   onPlay,
   selectedShowId,
   onSelectShow,
+  onAddFolders,
 }: ShowsViewProps) {
   const selectedShow = shows.find((s) => s.id === selectedShowId) ?? null;
+  const selectedTitle = selectedShow ? parseReleaseName(selectedShow.title).title : '';
   const [activeSeason, setActiveSeason] = useState<number>(0);
 
   useEffect(() => {
@@ -51,7 +55,7 @@ export function ShowsView({
       <div className="flex items-baseline justify-between">
         <h2 className="text-lg font-semibold tracking-tight text-zinc-100">Shows</h2>
         <span className="font-mono text-xs text-zinc-500">
-          {shows.length} {shows.length === 1 ? 'series' : 'series'}
+          {shows.length} series
         </span>
       </div>
 
@@ -64,42 +68,52 @@ export function ShowsView({
           <p className="mt-1 text-xs text-zinc-500">
             Organize episodes inside your Shows folder and hit Refresh.
           </p>
+          {onAddFolders && (
+            <button type="button" onClick={onAddFolders} className="mt-5 inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200">
+              <FolderPlus className="h-4 w-4" /> Add folders
+            </button>
+          )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {shows.map((show) => (
-            <button
-              key={show.id}
-              type="button"
-              onClick={() => onSelectShow(show.id)}
-              className="hairline-card group overflow-hidden rounded-2xl text-left focus:outline-none"
-            >
-              <div className="relative">
-                <MediaThumb
-                  src={show.thumbUrl}
-                  alt={show.title}
-                  kind="show"
-                  imgClassName="group-hover:scale-[1.03]"
-                />
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/10 to-transparent" />
-                <div className="absolute right-3 bottom-3 rounded-full border border-white/15 bg-black/55 px-2.5 py-0.5 font-mono text-[10px] font-medium text-zinc-200 backdrop-blur-md">
-                  {show.episodeCount} ep{show.episodeCount === 1 ? '' : 's'}
+        <div className="relay-card-grid">
+          {shows.map((show) => {
+            const { title, year } = parseReleaseName(show.title);
+            const meta = [
+              year,
+              `${show.seasons.length} ${show.seasons.length === 1 ? 'season' : 'seasons'}`,
+            ].filter(Boolean);
+            return (
+              <button
+                key={show.id}
+                type="button"
+                onClick={() => onSelectShow(show.id)}
+                title={show.title}
+                className="hairline-card group flex min-w-0 flex-col overflow-hidden rounded-2xl text-left"
+              >
+                <div className="relative w-full">
+                  <MediaThumb
+                    src={show.thumbUrl}
+                    alt={show.title}
+                    kind="show"
+                    imgClassName="group-hover:scale-[1.03]"
+                  />
+                  <div className="absolute right-2 bottom-2 rounded-full border border-white/15 bg-black/55 px-2.5 py-0.5 font-mono text-[10px] font-medium text-zinc-200 backdrop-blur-md">
+                    {show.episodeCount} ep{show.episodeCount === 1 ? '' : 's'}
+                  </div>
                 </div>
-              </div>
 
-              <div className="p-3.5">
-                <h3 className="truncate text-[14px] font-medium text-zinc-100 transition-colors group-hover:text-white">
-                  {show.title}
-                </h3>
-                <p className="mt-1 text-[11px] text-zinc-500">
-                  {show.seasons.length} {show.seasons.length === 1 ? 'season' : 'seasons'}
-                </p>
-                {showNodeName && show.nodeName && (
-                  <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{show.nodeName}</span>
-                )}
-              </div>
-            </button>
-          ))}
+                <div className="w-full p-2.5 sm:p-3.5">
+                  <h3 className="line-clamp-2 text-[13px] leading-snug font-medium break-words text-zinc-100 transition-colors group-hover:text-white">
+                    {title}
+                  </h3>
+                  <p className="mt-1 text-[11px] text-zinc-500">{meta.join(' · ')}</p>
+                  {showNodeName && show.nodeName && (
+                    <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{show.nodeName}</span>
+                  )}
+                </div>
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -110,7 +124,7 @@ export function ShowsView({
             className="fixed inset-0 z-50 flex justify-end"
             role="dialog"
             aria-modal="true"
-            aria-label={selectedShow.title}
+            aria-label={selectedTitle}
           >
             <div
               onClick={() => onSelectShow(null)}
@@ -120,14 +134,14 @@ export function ShowsView({
             <aside className="animate-slide-in-right relative flex h-full w-full max-w-2xl flex-col border-l border-white/[0.09] bg-[#0c0c0f]/95 shadow-2xl backdrop-blur-2xl">
               {/* Drawer Header */}
               <div className="relative shrink-0 border-b border-white/[0.07]">
-                <div className="relative h-44 w-full overflow-hidden">
+                <div className="relative h-[clamp(10rem,34vh,18rem)] w-full overflow-hidden">
                   <MediaThumb
                     src={selectedShow.thumbUrl}
                     alt={selectedShow.title}
                     kind="show"
                     aspectClass="h-full w-full"
                   />
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#0c0c0f] via-[#0c0c0f]/55 to-black/30" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#0c0c0f] via-[#0c0c0f]/35 to-transparent" />
 
                   <button
                     type="button"
@@ -139,10 +153,13 @@ export function ShowsView({
                   </button>
 
                   <div className="absolute inset-x-0 bottom-0 p-5 sm:p-6">
-                    <h2 className="text-xl font-semibold tracking-tight text-white sm:text-2xl">
-                      {selectedShow.title}
+                    <h2
+                      title={selectedShow.title}
+                      className="line-clamp-2 text-xl font-semibold tracking-tight break-words text-white drop-shadow-lg sm:text-2xl"
+                    >
+                      {selectedTitle}
                     </h2>
-                    <p className="mt-1 text-xs text-zinc-400">
+                    <p className="mt-1 text-xs text-zinc-300 drop-shadow">
                       {selectedShow.seasons.length}{' '}
                       {selectedShow.seasons.length === 1 ? 'Season' : 'Seasons'} ·{' '}
                       {selectedShow.episodeCount}{' '}
@@ -179,28 +196,28 @@ export function ShowsView({
               </div>
 
               {/* Episode list */}
-              <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <div className="flex-1 overflow-y-auto p-3 sm:p-6">
                 <div className="space-y-2.5">
                   {currentSeasonObj?.episodes.map((ep) => {
                     const prog = progressMap[ep.id];
                     const pct = getProgressPercent(prog);
                     const code = formatEpisodeCode(ep.season, ep.episode);
+                    const title = episodeTitle(ep.title, ep.season, ep.episode);
 
                     return (
                       <div
                         key={ep.id}
-                        className="hairline-card group flex items-center gap-3.5 rounded-2xl p-2.5"
+                        className="hairline-card group flex items-center gap-2.5 rounded-2xl p-2 sm:gap-3.5 sm:p-2.5"
                       >
                         <button
                           type="button"
                           onClick={() => onPlay(ep)}
-                          className="relative h-[68px] w-28 shrink-0 overflow-hidden rounded-xl focus:outline-none sm:h-[76px] sm:w-32"
+                          aria-label={`Play ${title}`}
+                          className="relative aspect-video w-24 shrink-0 overflow-hidden rounded-xl sm:w-36"
                         >
                           <MediaThumb
                             src={ep.thumbUrl}
-                            alt={ep.title}
-                            ext={ep.ext}
-                            size={ep.size}
+                            alt={title}
                             kind="video"
                             aspectClass="h-full w-full"
                             compact
@@ -223,29 +240,24 @@ export function ShowsView({
                         <button
                           type="button"
                           onClick={() => onPlay(ep)}
-                          className="min-w-0 flex-1 text-left focus:outline-none"
+                          title={ep.name}
+                          className="min-w-0 flex-1 text-left"
                         >
-                          <div className="flex items-center gap-2">
-                            {code && (
-                              <span className="shrink-0 rounded-md border border-sky-400/20 bg-sky-400/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-300">
-                                {code}
-                              </span>
-                            )}
-                            <h3 className="truncate text-[13px] font-medium text-zinc-100 group-hover:text-white">
-                              {ep.title}
-                            </h3>
-                          </div>
-                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
-                            <span className="font-mono">{normalizeExt(ep.ext)}</span>
-                            <span>·</span>
+                          {code && (
+                            <span className="font-mono text-[10px] font-medium text-sky-300">
+                              {code}
+                            </span>
+                          )}
+                          <h3 className="line-clamp-2 text-[13px] leading-snug font-medium break-words text-zinc-100 group-hover:text-white">
+                            {title}
+                          </h3>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-500">
                             <span className="font-mono">{formatBytes(ep.size)}</span>
+                            <span className="hidden font-mono sm:inline">{normalizeExt(ep.ext)}</span>
                             {prog && prog.duration > 0 && (
-                              <>
-                                <span>·</span>
-                                <span className="text-sky-400">
-                                  Resume {formatDuration(prog.currentTime)}
-                                </span>
-                              </>
+                              <span className="text-sky-400">
+                                Resume {formatDuration(prog.currentTime)}
+                              </span>
                             )}
                           </div>
                         </button>
@@ -255,7 +267,7 @@ export function ShowsView({
                           download={ep.name}
                           title={`Download ${ep.name}`}
                           aria-label={`Download ${ep.name}`}
-                          className="mr-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-400 transition-colors hover:border-white/[0.16] hover:bg-white/[0.1] hover:text-white"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-400 transition-colors hover:border-white/[0.16] hover:bg-white/[0.1] hover:text-white"
                         >
                           <Download className="h-3.5 w-3.5" strokeWidth={1.8} />
                         </a>

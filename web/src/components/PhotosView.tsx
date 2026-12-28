@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   FolderArchive,
+  FolderPlus,
   Image as ImageIcon,
   X,
 } from 'lucide-react';
@@ -18,6 +19,8 @@ interface PhotosViewProps {
   albums: PhotoAlbum[];
   initialPhotoId?: string | null;
   onClearInitialPhoto?: () => void;
+  /** Only provided on the host. */
+  onAddFolders?: () => void;
 }
 
 export function PhotosView({
@@ -26,6 +29,7 @@ export function PhotosView({
   albums,
   initialPhotoId,
   onClearInitialPhoto,
+  onAddFolders,
 }: PhotosViewProps) {
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string>('__all__');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -117,7 +121,7 @@ export function PhotosView({
             <button
               type="button"
               onClick={() => setSelectedAlbumKey('__all__')}
-              className={`flex w-44 shrink-0 flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
+              className={`flex w-32 shrink-0 sm:w-44 flex-col justify-between rounded-2xl border p-3.5 text-left transition-all ${
                 selectedAlbumKey === '__all__'
                   ? 'border-white/25 bg-white/[0.1] text-white shadow-[0_8px_24px_-12px_rgba(0,0,0,0.8)]'
                   : 'border-white/[0.07] bg-[#111114] text-zinc-300 hover:border-white/[0.15] hover:bg-[#16161b]'
@@ -140,7 +144,7 @@ export function PhotosView({
               return (
                 <div
                   key={key}
-                  className={`group relative flex w-56 shrink-0 flex-col overflow-hidden rounded-2xl border transition-all ${
+                  className={`group relative flex w-44 shrink-0 sm:w-56 flex-col overflow-hidden rounded-2xl border transition-all ${
                     active
                       ? 'border-sky-400/50 bg-[#15181f] shadow-[0_8px_28px_-12px_rgba(56,189,248,0.28)]'
                       : 'border-white/[0.07] bg-[#111114] hover:border-white/[0.16] hover:bg-[#15151a]'
@@ -167,7 +171,7 @@ export function PhotosView({
                     </div>
 
                     <div className="px-3.5 pt-2.5 pb-1.5">
-                      <p className="truncate text-[13px] font-medium text-zinc-100">
+                      <p title={album.title} className="truncate text-[13px] font-medium text-zinc-100">
                         {album.title}
                       </p>
                       {showNodeName && album.nodeName && (
@@ -183,7 +187,8 @@ export function PhotosView({
                       className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:border-white/[0.18] hover:bg-white/[0.1] hover:text-white"
                     >
                       <FolderArchive className="h-3 w-3" />
-                      <span>Download Album (.zip)</span>
+                      <span className="sm:hidden">Download .zip</span>
+                      <span className="hidden sm:inline">Download Album (.zip)</span>
                     </a>
                   </div>
                 </div>
@@ -196,8 +201,8 @@ export function PhotosView({
       {/* Photo Grid */}
       <section>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-baseline gap-2.5">
-            <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
+          <div className="flex min-w-0 items-baseline gap-2.5">
+            <h2 className="truncate text-lg font-semibold tracking-tight text-zinc-100">
               {activeAlbum ? activeAlbum.title : 'Photos'}
             </h2>
             <span className="font-mono text-xs text-zinc-500">
@@ -224,8 +229,15 @@ export function PhotosView({
             </div>
             <p className="text-sm font-medium text-zinc-300">No photos found</p>
             <p className="mt-1 text-xs text-zinc-500">
-              Add images to your Photos folder and hit Refresh.
+              {onAddFolders
+                ? 'Add a folder with images to your library, or hit Refresh.'
+                : 'Images shared by the host will show up here.'}
             </p>
+            {onAddFolders && (
+              <button type="button" onClick={onAddFolders} className="mt-5 inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200">
+                <FolderPlus className="h-4 w-4" /> Add folders
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3 md:grid-cols-4 lg:grid-cols-5">
@@ -270,21 +282,22 @@ export function PhotosView({
             {/* Top bar */}
             <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] px-4 py-3 sm:px-6">
               <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-zinc-100">
+                <p title={activePhoto.name} className="truncate text-sm font-medium text-zinc-100">
                   {activePhoto.name}
                 </p>
-                <p className="font-mono text-[11px] text-zinc-500">
+                <p className="truncate font-mono text-[11px] text-zinc-500">
                   {lightboxIndex + 1} / {filteredPhotos.length} ·{' '}
                   {formatBytes(activePhoto.size)}
                   {activePhoto.album ? ` · ${activePhoto.album}` : ''}
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <a
                   href={activePhoto.downloadUrl}
                   download={activePhoto.name}
-                  className="flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.16]"
+                  aria-label="Download"
+                  className="flex h-9 items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3 sm:px-3.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.16]"
                 >
                   <Download className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">Download</span>
@@ -301,7 +314,7 @@ export function PhotosView({
             </div>
 
             {/* Image area */}
-            <div className="relative flex flex-1 items-center justify-center overflow-hidden p-4 sm:p-8">
+            <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-2 sm:p-8">
               <img
                 key={activePhoto.id}
                 src={activePhoto.streamUrl}
@@ -320,7 +333,7 @@ export function PhotosView({
                       )
                     }
                     aria-label="Previous photo"
-                    className="absolute top-1/2 left-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:left-6"
+                    className="absolute top-1/2 left-2 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:left-6"
                   >
                     <ChevronLeft className="h-5 w-5" />
                   </button>
@@ -330,7 +343,7 @@ export function PhotosView({
                       setLightboxIndex((lightboxIndex + 1) % filteredPhotos.length)
                     }
                     aria-label="Next photo"
-                    className="absolute top-1/2 right-3 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-6"
+                    className="absolute top-1/2 right-2 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-6"
                   >
                     <ChevronRight className="h-5 w-5" />
                   </button>

@@ -78,11 +78,13 @@ export default function App() {
     setShowSearch(false);
     setShowShare(false);
     setSettingsTab(null);
-    setInfo((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    // A 401 means a PIN is now required, even if the last info response said otherwise.
+    setInfo((prev) => (prev ? { ...prev, authRequired: true, authenticated: false } : prev));
   }, []);
 
   const loadLibraryData = useCallback(async () => {
     const request = ++libraryRequest.current;
+    setLoadError(null);
     try {
       const lib = await fetchLibrary();
       if (request !== libraryRequest.current) return;
@@ -107,7 +109,8 @@ export default function App() {
     setInfo(infoData);
     document.title = infoData.nodeName ? `Relay · ${infoData.nodeName}` : 'Relay';
     if (!infoData.authRequired || infoData.authenticated) {
-      await loadLibraryData();
+      // Not awaited: an offline peer makes this slow, and it handles its own errors.
+      void loadLibraryData();
     } else {
       clearSession();
     }
@@ -216,6 +219,8 @@ export default function App() {
 
   const nodes: NodeSummary[] = library?.nodes ?? [];
   const multiNode = nodes.length > 1;
+  const showNodeName = !deviceFilter && nodes.filter((node) => node.online).length > 1;
+  const addFolders = info?.isLocalHost === true ? () => setSettingsTab('folders') : undefined;
   const filteredLibrary = useMemo(() => {
     if (!library) return null;
     const matchesDevice = (entry: { nodeId?: string }) =>
@@ -315,7 +320,7 @@ export default function App() {
         counts={counts}
       />
 
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 sm:py-8">
+      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 sm:py-8 2xl:max-w-[110rem]">
         {info.isLocalHost === true && !info.roots?.length && (
           <section className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-sky-400/20 bg-sky-400/[0.06] p-5 sm:p-6">
             <h1 className="text-base font-semibold text-zinc-100">
@@ -335,6 +340,7 @@ export default function App() {
               <button key={node.id} type="button" aria-pressed={deviceFilter === node.id} aria-label={`${node.name}, ${node.online ? 'online' : 'offline'}`} onClick={() => selectDevice(node.id)} className={`flex shrink-0 items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium ${deviceFilter === node.id ? 'border-white/20 bg-white/[0.12] text-white' : 'border-white/[0.07] bg-white/[0.03] text-zinc-400 hover:text-white'}`}>
                 <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${node.online ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
                 {node.name}
+                {!node.online && <span className="text-[10px] text-zinc-500">· offline</span>}
               </button>
             ))}
           </nav>
@@ -352,9 +358,19 @@ export default function App() {
             </button>
           </div>
         ) : !filteredLibrary ? (
-          <div className="flex items-center justify-center py-24 text-zinc-500">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
-            <span className="text-xs">Loading library…</span>
+          <div role="status" aria-label="Loading library">
+            <div aria-hidden="true" className="relay-shimmer mb-4 h-6 w-28 rounded-lg" />
+            <div aria-hidden="true" className="relay-card-grid">
+              {Array.from({ length: 8 }, (_, index) => (
+                <div key={index} className="overflow-hidden rounded-2xl border border-white/[0.075] bg-[#111114]">
+                  <div className="relay-shimmer aspect-video" />
+                  <div className="space-y-2 p-2.5 sm:p-3.5">
+                    <div className="relay-shimmer h-3.5 w-3/4 rounded" />
+                    <div className="relay-shimmer h-3 w-1/2 rounded" />
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         ) : (
           <div className="animate-fade-in">
@@ -362,7 +378,9 @@ export default function App() {
               <MoviesView
                 movies={filteredLibrary.movies}
                 other={filteredLibrary.other}
-                showNodeName={multiNode}
+                shows={filteredLibrary.shows}
+                showNodeName={showNodeName}
+                onAddFolders={addFolders}
                 progressMap={progressMap}
                 onPlay={setPlayingItem}
                 onClearProgress={handleClearProgress}
@@ -373,7 +391,8 @@ export default function App() {
             {activeTab === 'shows' && (
               <ShowsView
                 shows={filteredLibrary.shows}
-                showNodeName={multiNode}
+                showNodeName={showNodeName}
+                onAddFolders={addFolders}
                 progressMap={progressMap}
                 onPlay={setPlayingItem}
                 selectedShowId={selectedShowId}
@@ -386,7 +405,8 @@ export default function App() {
                 key={deviceFilter}
                 photos={filteredLibrary.photos}
                 albums={filteredLibrary.photoAlbums}
-                showNodeName={multiNode}
+                showNodeName={showNodeName}
+                onAddFolders={addFolders}
                 initialPhotoId={pendingPhotoId}
                 onClearInitialPhoto={() => setPendingPhotoId(null)}
               />
@@ -394,6 +414,8 @@ export default function App() {
 
             {activeTab === 'drop' && !info.readOnly && info.uploadEnabled && (
               <DropView
+                // Info omits the upload root id, so the target is only certain with one folder.
+                targetFolder={info.roots?.length === 1 ? info.roots[0].name : undefined}
                 onUploadComplete={() => {
                   showToast('ok', 'Upload complete — refreshing library');
                   void handleRefresh();
@@ -405,8 +427,8 @@ export default function App() {
       </main>
 
       {/* Subtle footer */}
-      <footer className="border-t border-white/[0.05] px-4 py-4 text-center sm:px-6">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-600">
+      <footer className="border-t border-white/[0.05] py-4 text-center">
+        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-4 text-[11px] text-zinc-600 sm:px-6 2xl:max-w-[110rem]">
           <span>
             Relay · <span className="text-zinc-500">{info.nodeName}</span>
           </span>
@@ -422,6 +444,9 @@ export default function App() {
       {playingItem && (
         <VideoPlayerModal
           item={playingItem}
+          showTitle={library?.shows.find((show) =>
+            show.seasons.some((season) => season.episodes.some((ep) => ep.id === playingItem.id)),
+          )?.title}
           onClose={() => setPlayingItem(null)}
           onProgressSaved={syncProgress}
         />

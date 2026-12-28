@@ -41,6 +41,16 @@ export function formatRelativeTime(iso: string): string {
   return `${diffDay}d ago`;
 }
 
+const platform = typeof navigator === 'undefined' ? '' : navigator.platform;
+
+/** macOS only: iPadOS also reports "MacIntel", but has touch points. */
+export const isMacOS = platform.startsWith('Mac') && navigator.maxTouchPoints <= 1;
+
+export const searchShortcut = /^(Mac|iPhone|iPad)/.test(platform) ? '⌘K' : 'Ctrl K';
+
+/** External players worth naming on this platform. */
+export const externalPlayers = isMacOS ? 'VLC or IINA' : 'VLC';
+
 export function getAbsoluteUrl(pathOrUrl: string): string {
   try {
     return new URL(pathOrUrl, window.location.origin).toString();
@@ -136,22 +146,22 @@ export function getCodecWarning(ext: string, mime: string, name: string): CodecW
     return {
       severity: 'warn',
       message: canPlayMkv
-        ? 'MKV container detected. Browser audio/subtitle support can be limited — use VLC or IINA for best playback.'
-        : 'This browser cannot natively play MKV streams reliably. Open in VLC or IINA for smooth playback.',
+        ? `MKV: audio or subtitles may be missing here. Try ${externalPlayers}.`
+        : `MKV may not play in this browser. Try ${externalPlayers}.`,
     };
   }
 
   if (isLegacy) {
     return {
       severity: 'warn',
-      message: `${normalizeExt(lowerExt)} files rarely play directly in browsers. Open in VLC or IINA instead.`,
+      message: `${normalizeExt(lowerExt)} rarely plays in browsers. Try ${externalPlayers}.`,
     };
   }
 
   if (isHevcName && !canPlayHevc) {
     return {
       severity: 'warn',
-      message: 'This looks like an HEVC (H.265) video, which your browser may not decode. Open in VLC or IINA if playback stalls or has no video.',
+      message: `HEVC video may not decode here. Try ${externalPlayers}.`,
     };
   }
 
@@ -160,7 +170,7 @@ export function getCodecWarning(ext: string, mime: string, name: string): CodecW
     if (support === '') {
       return {
         severity: 'warn',
-        message: `Your browser reports no native support for ${mime}. Try VLC or IINA if it fails to play.`,
+        message: `No native support for ${mime}. Try ${externalPlayers} if it fails.`,
       };
     }
   }
@@ -168,7 +178,7 @@ export function getCodecWarning(ext: string, mime: string, name: string): CodecW
   if (isHevcName) {
     return {
       severity: 'info',
-      message: 'HEVC video detected. If audio or subtitles are missing, switch to VLC or IINA.',
+      message: `HEVC: if audio or subtitles are missing, try ${externalPlayers}.`,
     };
   }
 

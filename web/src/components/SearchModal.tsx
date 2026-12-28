@@ -1,14 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  File as FileIcon,
-  Film,
-  Image as ImageIcon,
-  Search,
-  Tv,
-  X,
-} from 'lucide-react';
+import { Search, X } from 'lucide-react';
+import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
 import { formatBytes, formatEpisodeCode, matchesQuery, normalizeExt } from '../lib/utils.ts';
 import type { LibraryResponse, MediaItem, Show } from '../types.ts';
+import { MediaThumb } from './MediaThumb.tsx';
 
 interface SearchResult {
   id: string;
@@ -18,6 +13,51 @@ interface SearchResult {
   badge: string;
   item?: MediaItem;
   show?: Show;
+}
+
+// Cleans up names for display only; runs after matching and slicing.
+function toDisplay(result: SearchResult): SearchResult {
+  const { type, item, show } = result;
+  if (type === 'movie' && item) {
+    const { title, year } = parseReleaseName(item.title);
+    return { ...result, title, subtitle: [year, result.subtitle].filter(Boolean).join(' · ') };
+  }
+  if (type === 'show' && show) {
+    return { ...result, title: parseReleaseName(show.title).title };
+  }
+  if (type === 'episode' && item && show) {
+    const code = formatEpisodeCode(item.season, item.episode);
+    const title = episodeTitle(item.title, item.season, item.episode);
+    return {
+      ...result,
+      title: code ? `${code} · ${title}` : title,
+      subtitle: `${parseReleaseName(show.title).title} · ${formatBytes(item.size)}`,
+    };
+  }
+  return result;
+}
+
+function ResultThumb({ result }: { result: SearchResult }) {
+  const { type, item, show } = result;
+  const src =
+    type === 'show'
+      ? show?.thumbUrl
+      : type === 'photo'
+        ? item?.thumbUrl || item?.streamUrl
+        : type === 'other'
+          ? undefined
+          : item?.thumbUrl;
+  return (
+    <div aria-hidden="true" className="h-10 w-16 shrink-0 overflow-hidden rounded-lg border border-white/[0.08] sm:h-12 sm:w-20">
+      <MediaThumb
+        src={src}
+        alt={show?.title ?? item?.title ?? result.title}
+        kind={type === 'show' || type === 'photo' || type === 'other' ? type : 'video'}
+        aspectClass="h-full w-full"
+        compact
+      />
+    </div>
+  );
 }
 
 interface SearchModalProps {
@@ -87,6 +127,7 @@ export function SearchModal({
               subtitle: `${s.title} · ${formatBytes(ep.size)}`,
               badge: 'Episode',
               item: ep,
+              show: s,
             });
           }
         }
@@ -119,7 +160,7 @@ export function SearchModal({
       }
     }
 
-    return all.slice(0, 40);
+    return all.slice(0, 40).map(toDisplay);
   }, [library, query]);
 
   useEffect(() => {
@@ -165,6 +206,8 @@ export function SearchModal({
           results.length === 0 ? 0 : (prev - 1 + results.length) % results.length,
         );
       } else if (e.key === 'Enter') {
+        // Let the clear and close buttons handle their own Enter.
+        if ((e.target as HTMLElement | null)?.closest('[data-control]')) return;
         e.preventDefault();
         activateResult(results[activeIndex]);
       }
@@ -173,16 +216,9 @@ export function SearchModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [results, activeIndex, onClose]);
 
-  const getIcon = (type: SearchResult['type']) => {
-    if (type === 'show') return Tv;
-    if (type === 'photo') return ImageIcon;
-    if (type === 'other') return FileIcon;
-    return Film;
-  };
-
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
+      className="fixed inset-0 z-50 flex items-start justify-center px-3 pt-3 sm:px-4 sm:pt-[12vh]"
       role="dialog"
       aria-modal="true"
       aria-label="Global search"
@@ -192,7 +228,7 @@ export function SearchModal({
         className="animate-fade-in absolute inset-0 bg-black/75 backdrop-blur-md"
       />
 
-      <div className="animate-scale-in relative flex max-h-[70vh] w-full max-w-xl flex-col overflow-hidden rounded-3xl border border-white/[0.11] bg-[#111114]/95 shadow-[0_36px_100px_-20px_rgba(0,0,0,0.95)] backdrop-blur-2xl">
+      <div className="animate-scale-in relative flex max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl flex-col sm:max-h-[70vh] overflow-hidden rounded-3xl border border-white/[0.11] bg-[#111114]/95 shadow-[0_36px_100px_-20px_rgba(0,0,0,0.95)] backdrop-blur-2xl">
         {/* Input */}
         <div className="flex items-center gap-3 border-b border-white/[0.08] px-4 py-3.5">
           <Search className="h-4 w-4 shrink-0 text-zinc-400" strokeWidth={1.9} />
@@ -202,11 +238,12 @@ export function SearchModal({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search movies, shows, episodes, photos, files…"
-            className="w-full bg-transparent text-[14px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+            className="w-full min-w-0 bg-transparent text-base text-zinc-100 placeholder:text-zinc-500 focus:outline-none sm:text-[14px]"
           />
           {query && (
             <button
               type="button"
+              data-control
               onClick={() => setQuery('')}
               aria-label="Clear search"
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/[0.06] text-zinc-400 hover:text-white"
@@ -217,6 +254,14 @@ export function SearchModal({
           <kbd className="hidden rounded border border-white/10 bg-black/40 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 sm:inline">
             ESC
           </kbd>
+          <button
+            type="button"
+            data-control
+            onClick={onClose}
+            className="shrink-0 text-[13px] font-medium text-sky-400 sm:hidden"
+          >
+            Close
+          </button>
         </div>
 
         {/* Results */}
@@ -227,7 +272,6 @@ export function SearchModal({
             </div>
           ) : (
             results.map((result, idx) => {
-              const Icon = getIcon(result.type);
               const active = idx === activeIndex;
               return (
                 <button
@@ -236,30 +280,24 @@ export function SearchModal({
                   type="button"
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => activateResult(result)}
-                  className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition-colors ${
+                  title={result.item?.name ?? result.show?.title}
+                  className={`flex w-full items-center gap-3 rounded-2xl px-2 py-2 text-left transition-colors sm:px-3 ${
                     active ? 'bg-white/[0.09]' : 'hover:bg-white/[0.05]'
                   }`}
                 >
-                  <div
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
-                      active
-                        ? 'border-sky-400/30 bg-sky-400/10 text-sky-300'
-                        : 'border-white/[0.07] bg-white/[0.03] text-zinc-400'
-                    }`}
-                  >
-                    <Icon className="h-4 w-4" strokeWidth={1.7} />
-                  </div>
+                  <ResultThumb result={result} />
 
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13px] font-medium text-zinc-100">
+                    <p className="line-clamp-2 text-[13px] leading-snug font-medium break-words text-zinc-100">
                       {result.title}
                     </p>
-                    <p className="truncate text-[11px] text-zinc-500">
+                    <p className="mt-0.5 truncate text-[11px] text-zinc-500">
+                      <span className="sm:hidden">{result.badge} · </span>
                       {result.subtitle}
                     </p>
                   </div>
 
-                  <span className="shrink-0 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-zinc-400">
+                  <span className="hidden shrink-0 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-zinc-400 sm:inline">
                     {result.badge}
                   </span>
                 </button>

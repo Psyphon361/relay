@@ -1,28 +1,43 @@
-import { Download, File as FileIcon, Film, Play, X } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronRight, Download, File as FileIcon, Film, FolderPlus, Play, X } from 'lucide-react';
 import { getProgressPercent } from '../lib/progress.ts';
-import { formatBytes, formatDuration, normalizeExt } from '../lib/utils.ts';
-import type { MediaItem, PlaybackProgress } from '../types.ts';
+import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
+import { formatBytes, formatDuration, formatEpisodeCode, normalizeExt } from '../lib/utils.ts';
+import type { MediaItem, PlaybackProgress, Show } from '../types.ts';
 import { MediaThumb } from './MediaThumb.tsx';
 
 interface MoviesViewProps {
   showNodeName: boolean;
   movies: MediaItem[];
   other: MediaItem[];
+  shows: Show[];
   progressMap: Record<string, PlaybackProgress>;
   onPlay: (item: MediaItem) => void;
   onClearProgress: (itemId: string) => void;
   allPlayableItems: MediaItem[];
+  onAddFolders?: () => void;
 }
 
 export function MoviesView({
   showNodeName,
   movies,
   other,
+  shows,
   progressMap,
   onPlay,
   onClearProgress,
   allPlayableItems,
+  onAddFolders,
 }: MoviesViewProps) {
+  const [showOther, setShowOther] = useState(false);
+
+  const showByEpisode = new Map<string, Show>();
+  for (const show of shows) {
+    for (const season of show.seasons) {
+      for (const episode of season.episodes) showByEpisode.set(episode.id, show);
+    }
+  }
+
   const continueItems = Object.values(progressMap)
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((prog) => {
@@ -37,7 +52,7 @@ export function MoviesView({
       {/* Continue Watching */}
       {continueItems.length > 0 && (
         <section>
-          <div className="mb-4 flex items-baseline justify-between">
+          <div className="mb-4 flex items-baseline justify-between gap-3">
             <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
               Continue Watching
             </h2>
@@ -46,26 +61,35 @@ export function MoviesView({
             </span>
           </div>
 
-          <div className="no-scrollbar -mx-4 flex gap-4 overflow-x-auto px-4 pb-2 sm:mx-0 sm:px-0">
+          <div className="no-scrollbar -mx-4 flex gap-3 overflow-x-auto px-4 pb-2 sm:mx-0 sm:gap-4 sm:px-0">
             {continueItems.map(({ item, progress }) => {
               const pct = getProgressPercent(progress);
               const remaining = Math.max(0, progress.duration - progress.currentTime);
+              const show = showByEpisode.get(item.id);
+              const title = parseReleaseName(show ? show.title : item.title).title;
+              const detail = show
+                ? [
+                    formatEpisodeCode(item.season, item.episode),
+                    episodeTitle(item.title, item.season, item.episode),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : '';
               return (
                 <article
                   key={item.id}
-                  className="hairline-card group relative w-72 shrink-0 overflow-hidden rounded-2xl"
+                  className="hairline-card group relative w-64 shrink-0 overflow-hidden rounded-2xl sm:w-72"
                 >
                   <button
                     type="button"
                     onClick={() => onPlay(item)}
-                    className="block w-full text-left focus:outline-none"
+                    title={item.name}
+                    className="block w-full text-left"
                   >
                     <div className="relative">
                       <MediaThumb
                         src={item.thumbUrl}
-                        alt={item.title}
-                        ext={item.ext}
-                        size={item.size}
+                        alt={show ? show.title : item.title}
                         kind="video"
                         imgClassName="group-hover:scale-[1.03]"
                       />
@@ -85,10 +109,11 @@ export function MoviesView({
                       </div>
                     </div>
 
-                    <div className="p-3.5">
-                      <h3 className="truncate text-[13px] font-medium text-zinc-100">
-                        {item.title}
-                      </h3>
+                    <div className="p-2.5 sm:p-3.5">
+                      <h3 className="truncate text-[13px] font-medium text-zinc-100">{title}</h3>
+                      {detail && (
+                        <p className="mt-0.5 truncate text-[11px] text-zinc-400">{detail}</p>
+                      )}
                       <p className="mt-0.5 text-[11px] text-zinc-500">
                         {formatDuration(remaining)} left
                       </p>
@@ -106,7 +131,7 @@ export function MoviesView({
                     }}
                     title="Remove from Continue Watching"
                     aria-label="Remove from Continue Watching"
-                    className="absolute top-2.5 right-2.5 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/55 text-zinc-300 opacity-0 backdrop-blur-md transition-all hover:bg-black/80 hover:text-white group-hover:opacity-100 focus:opacity-100"
+                    className="absolute top-2.5 right-2.5 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/55 text-zinc-300 backdrop-blur-md transition-all hover:bg-black/80 hover:text-white focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -135,85 +160,76 @@ export function MoviesView({
             <p className="mt-1 text-xs text-zinc-500">
               Add video files to your Movies folder and hit Refresh.
             </p>
+            {onAddFolders && (
+              <button type="button" onClick={onAddFolders} className="mt-5 inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200">
+                <FolderPlus className="h-4 w-4" /> Add folders
+              </button>
+            )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="relay-card-grid">
             {movies.map((movie) => {
               const progress = progressMap[movie.id];
               const pct = getProgressPercent(progress);
+              const { title, year, tags } = parseReleaseName(movie.title);
+              const meta = [year, tags[0],formatBytes(movie.size)].filter(Boolean);
               return (
                 <article
                   key={movie.id}
-                  className="hairline-card group relative flex flex-col overflow-hidden rounded-2xl"
+                  className="hairline-card group relative flex min-w-0 flex-col overflow-hidden rounded-2xl"
                 >
                   <button
                     type="button"
                     onClick={() => onPlay(movie)}
-                    className="relative block w-full text-left focus:outline-none"
+                    title={movie.name}
+                    className="flex flex-1 flex-col text-left"
                   >
-                    <MediaThumb
-                      src={movie.thumbUrl}
-                      alt={movie.title}
-                      ext={movie.ext}
-                      size={movie.size}
-                      kind="video"
-                      imgClassName="group-hover:scale-[1.03]"
-                    />
+                    <div className="relative w-full">
+                      <MediaThumb
+                        src={movie.thumbUrl}
+                        alt={movie.title}
+                        kind="video"
+                        imgClassName="group-hover:scale-[1.03]"
+                      />
 
-                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent opacity-80" />
+                      {/* Hover play overlay */}
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+                        <span className="flex h-12 w-12 items-center justify-center rounded-full border border-white/25 bg-black/55 text-white shadow-2xl backdrop-blur-md">
+                          <Play className="ml-0.5 h-5 w-5 fill-white" />
+                        </span>
+                      </div>
 
-                    {/* Hover play overlay */}
-                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-                      <span className="flex h-12 w-12 items-center justify-center rounded-full border border-white/25 bg-black/55 text-white shadow-2xl backdrop-blur-md transition-transform duration-200 group-hover:scale-105">
-                        <Play className="ml-0.5 h-5 w-5 fill-white" />
-                      </span>
+                      {/* Progress bar if started */}
+                      {pct > 0 && (
+                        <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
+                          <div
+                            className="h-full bg-sky-400"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
 
-                    {/* Progress bar if started */}
-                    {pct > 0 && (
-                      <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
-                        <div
-                          className="h-full bg-sky-400"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    )}
-                  </button>
-
-                  <div className="flex items-start justify-between gap-2 p-3.5">
-                    <button
-                      type="button"
-                      onClick={() => onPlay(movie)}
-                      className="min-w-0 flex-1 text-left focus:outline-none"
-                    >
-                      <h3
-                        title={movie.title}
-                        className="truncate text-[13px] font-medium text-zinc-100 transition-colors group-hover:text-white"
-                      >
-                        {movie.title}
+                    <div className="w-full p-2.5 sm:p-3.5">
+                      <h3 className="line-clamp-2 text-[13px] leading-snug font-medium break-words text-zinc-100 transition-colors group-hover:text-white">
+                        {title}
                       </h3>
-                      <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-500">
-                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                          {normalizeExt(movie.ext)}
-                        </span>
-                        <span className="font-mono">{formatBytes(movie.size)}</span>
-                      </div>
+                      <p className="mt-1 text-[11px] text-zinc-500">{meta.join(' · ')}</p>
                       {showNodeName && movie.nodeName && (
                         <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{movie.nodeName}</span>
                       )}
-                    </button>
+                    </div>
+                  </button>
 
-                    <a
-                      href={movie.downloadUrl}
-                      download={movie.name}
-                      title={`Download ${movie.name}`}
-                      aria-label={`Download ${movie.name}`}
-                      onClick={(e) => e.stopPropagation()}
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-400 transition-colors hover:border-white/[0.16] hover:bg-white/[0.09] hover:text-zinc-100"
-                    >
-                      <Download className="h-3.5 w-3.5" strokeWidth={1.8} />
-                    </a>
-                  </div>
+                  <a
+                    href={movie.downloadUrl}
+                    download={movie.name}
+                    title={`Download ${movie.name}`}
+                    aria-label={`Download ${movie.name}`}
+                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-black/55 text-zinc-200 backdrop-blur-md transition-colors hover:bg-black/80 hover:text-white"
+                  >
+                    <Download className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  </a>
                 </article>
               );
             })}
@@ -224,47 +240,55 @@ export function MoviesView({
       {/* Other files */}
       {other.length > 0 && (
         <section>
-          <div className="mb-4 flex items-baseline justify-between">
-            <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
-              Other Files
-            </h2>
-            <span className="font-mono text-xs text-zinc-500">{other.length}</span>
-          </div>
+          <h2>
+            <button
+              type="button"
+              onClick={() => setShowOther((open) => !open)}
+              aria-expanded={showOther}
+              className="flex items-center gap-1.5 rounded-lg py-1 text-sm font-medium text-zinc-400 transition-colors hover:text-zinc-100"
+            >
+              <ChevronRight className={`h-4 w-4 transition-transform ${showOther ? 'rotate-90' : ''}`} />
+              Other files ({other.length})
+            </button>
+          </h2>
 
-          <div className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#111114]/80 divide-y divide-white/[0.05]">
-            {other.map((file) => (
-              <div
-                key={file.id}
-                className="flex items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-white/[0.03]"
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-400">
-                    <FileIcon className="h-4 w-4" strokeWidth={1.6} />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="truncate text-[13px] font-medium text-zinc-200">
-                      {file.name}
-                    </p>
-                    <p className="font-mono text-[11px] text-zinc-500">
-                      {normalizeExt(file.ext)} · {formatBytes(file.size)}
-                    </p>
-                    {showNodeName && file.nodeName && (
-                      <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{file.nodeName}</span>
-                    )}
-                  </div>
-                </div>
-
-                <a
-                  href={file.downloadUrl}
-                  download={file.name}
-                  className="flex shrink-0 items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/[0.18] hover:bg-white/[0.1]"
+          {showOther && (
+            <div className="animate-fade-in mt-3 overflow-hidden rounded-2xl border border-white/[0.07] bg-[#111114]/80 divide-y divide-white/[0.05]">
+              {other.map((file) => (
+                <div
+                  key={file.id}
+                  className="flex items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-white/[0.03]"
                 >
-                  <Download className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Download</span>
-                </a>
-              </div>
-            ))}
-          </div>
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-400">
+                      <FileIcon className="h-4 w-4" strokeWidth={1.6} />
+                    </div>
+                    <div className="min-w-0">
+                      <p title={file.name} className="truncate text-[13px] font-medium text-zinc-200">
+                        {file.name}
+                      </p>
+                      <p className="font-mono text-[11px] text-zinc-500">
+                        {normalizeExt(file.ext)} · {formatBytes(file.size)}
+                      </p>
+                      {showNodeName && file.nodeName && (
+                        <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{file.nodeName}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <a
+                    href={file.downloadUrl}
+                    download={file.name}
+                    aria-label={`Download ${file.name}`}
+                    className="flex shrink-0 items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/[0.18] hover:bg-white/[0.1]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Download</span>
+                  </a>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
     </div>
