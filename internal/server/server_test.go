@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -527,6 +528,9 @@ func TestUploadRejectsSymlinkDirectory(t *testing.T) {
 }
 
 func TestUploadCleanupAfterDirectorySubstitution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses to rename a directory that is held open")
+	}
 	s, dir := newTestServer(t, "", false)
 	folder := filepath.Join(dir, "folder")
 	original := filepath.Join(dir, "original")
