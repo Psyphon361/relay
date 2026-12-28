@@ -1,4 +1,37 @@
+import { useState } from 'react';
+import { Check, Copy } from 'lucide-react';
+import { copyText, getShareUrls } from '../../lib/utils.ts';
+import type { InfoResponse } from '../../types.ts';
 import { card, button, dangerButton, field, title } from './styles.ts';
+
+export function ConnectCard({ info }: { info: InfoResponse }) {
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const copy = async (url: string) => {
+    if (!(await copyText(url))) return;
+    setCopiedUrl(url);
+    window.setTimeout(() => setCopiedUrl(previous => (previous === url ? null : previous)), 2000);
+  };
+
+  return (
+    <section className={`${card} space-y-3`}>
+      <div>
+        <h4 className={title}>Connect other devices</h4>
+        <p className="mt-1 text-xs text-zinc-500">Open one of these addresses on a device on the same Wi-Fi.</p>
+      </div>
+      <ul className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+        {getShareUrls(info).map(({ label, url }) => (
+          <li key={`${label}-${url}`} className="flex min-w-0 items-center gap-2 rounded-xl border border-white/[0.08] bg-black/30 py-1.5 pl-3 pr-1.5">
+            <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[9px] font-medium uppercase text-zinc-300">{label}</span>
+            <span className="min-w-0 flex-1 break-all font-mono text-xs text-zinc-200">{url}</span>
+            <button type="button" className={button} aria-label={`Copy ${url}`} onClick={() => void copy(url)}>
+              {copiedUrl === url ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 interface GeneralFormProps {
   id: string;

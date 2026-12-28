@@ -1,0 +1,18 @@
+import { useEffect } from 'react';
+
+let locks = 0;
+let previousOverflow = '';
+
+/** Body scroll lock for overlays that stack; safe whatever order they close in. */
+export function useScrollLock(active = true) {
+  useEffect(() => {
+    if (!active) return;
+    if (locks++ === 0) {
+      previousOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    return () => {
+      if (--locks === 0) document.body.style.overflow = previousOverflow;
+    };
+  }, [active]);
+}

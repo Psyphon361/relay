@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Check, Copy, Globe, Lock, ShieldCheck, X } from 'lucide-react';
-import { copyText } from '../lib/utils.ts';
+import { copyText, getShareUrls } from '../lib/utils.ts';
 import type { InfoResponse } from '../types.ts';
 
 interface ShareModalProps {
@@ -10,19 +10,7 @@ interface ShareModalProps {
 }
 
 export function ShareModal({ info, onClose }: ShareModalProps) {
-  const allUrls = useMemo(() => {
-    const items: Array<{ label: string; url: string }> = [];
-    for (const url of info.urls) {
-      items.push({ label: 'LAN', url });
-    }
-    if (info.mdnsUrl && !info.urls.includes(info.mdnsUrl)) {
-      items.push({ label: 'mDNS', url: info.mdnsUrl });
-    }
-    if (items.length === 0) {
-      items.push({ label: 'Local', url: window.location.origin });
-    }
-    return items;
-  }, [info.urls, info.mdnsUrl]);
+  const allUrls = useMemo(() => getShareUrls(info), [info.urls, info.mdnsUrl]);
 
   const [selectedUrl, setSelectedUrl] = useState(allUrls[0].url);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);

@@ -77,6 +77,7 @@ export function SearchModal({
 }: SearchModalProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const [isPhone] = useState(() => window.matchMedia('(max-width: 639px)').matches);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -237,7 +238,7 @@ export function SearchModal({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search movies, shows, episodes, photos, files…"
+            placeholder={isPhone ? 'Search library…' : 'Search movies, shows, episodes, photos, files…'}
             className="w-full min-w-0 bg-transparent text-base text-zinc-100 placeholder:text-zinc-500 focus:outline-none sm:text-[14px]"
           />
           {query && (

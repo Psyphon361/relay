@@ -2,14 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { FolderOpen, Loader2, MonitorSmartphone, SlidersHorizontal, X } from 'lucide-react';
 import { addAdminRoot, fetchAdminConfig, fetchAdminPeers, fetchHostFS, generatePairCode, pairPeer, removeAdminRoot, shutdownServer, unpairPeer, updateAdminSettings } from '../lib/api.ts';
-import type { AdminConfig, AdminPeersResponse, HostFSListing, PairCodeResponse } from '../types.ts';
+import type { AdminConfig, AdminPeersResponse, HostFSListing, InfoResponse, PairCodeResponse } from '../types.ts';
 import { DevicesSection } from './settings/DevicesSection.tsx';
-import { GeneralForm, ServerCard } from './settings/GeneralSection.tsx';
+import { ConnectCard, GeneralForm, ServerCard } from './settings/GeneralSection.tsx';
 import { LibrarySection } from './settings/LibrarySection.tsx';
-import { button, primary } from './settings/styles.ts';
+import { button, dangerButton, primary } from './settings/styles.ts';
 
 type SettingsTab = 'folders' | 'general' | 'devices';
 interface SettingsModalProps {
+  info: InfoResponse;
   initialTab?: SettingsTab;
   onClose: () => void;
   onChanged: () => void | Promise<void>;
@@ -26,7 +27,7 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : 'Unable to connect to Relay.';
 }
 
-export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: SettingsModalProps) {
+export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [config, setConfig] = useState<AdminConfig | null>(null);
   const [configLoading, setConfigLoading] = useState(true);
@@ -58,6 +59,44 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [peerUrl, setPeerUrl] = useState('');
   const [enteredCode, setEnteredCode] = useState('');
+  const [confirmClose, setConfirmClose] = useState(false);
+
+  const dirty = !!config && (nodeName !== config.nodeName || readOnly !== config.readOnly || pin !== '' || clearPin);
+  // Derived, so saving or reverting the edits withdraws the question.
+  const askingDiscard = confirmClose && dirty && !serverStopped;
+
+  useEffect(() => {
+    if (!dirty) setConfirmClose(false);
+  }, [dirty]);
+
+  const switchTab =(next: SettingsTab) => {
+    setTab(next);
+    setNotice('');
+    setMutationError('');
+    setConfirmShutdown(false);
+    setShutdownError('');
+    setConfirmClose(false);
+  };
+  const requestClose = () => {
+    if (mutationLock.current) return;
+    if (!dirty || serverStopped) {
+      onClose();
+      return;
+    }
+    if (tab !== 'general') switchTab('general');
+    setConfirmClose(true);
+  };
+  const keepEditing = () => {
+    setConfirmClose(false);
+    closeRef.current?.focus();
+  };
+
+  // Success messages clear themselves so they don't sit over the content on phones.
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const loadConfig = async () => {
     const request = ++configRequest.current;
@@ -126,7 +165,10 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
   }, []);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !mutationLock.current) onClose();
+      if (event.key === 'Escape') {
+        if (askingDiscard) keepEditing();
+        else requestClose();
+      }
       if (event.key !== 'Tab' || !dialogRef.current) return;
       const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(
         'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]',
@@ -145,7 +187,7 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  });
   useEffect(() => {
     if (!pairCode) return;
     const update = () => setSecondsLeft(Math.max(0, Math.ceil((Date.parse(pairCode.expiresAt) - Date.now()) / 1000)));
@@ -232,13 +274,12 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
   const paired = peers ? (peers.paired ?? []) : (config?.peers ?? []);
   const discovered = peers?.discovered ?? [];
   const activeSection = sections.find(section => section.id === tab) ?? sections[0];
-  const dirty = !!config && (nodeName !== config.nodeName || readOnly !== config.readOnly || pin !== '' || clearPin);
 
   return createPortal(
     <div ref={dialogRef} tabIndex={-1} className="fixed inset-0 z-50 flex items-center justify-center md:p-5" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-      <div className="animate-fade-in absolute inset-0 bg-black/75 backdrop-blur-md" onClick={() => { if (!mutationLock.current) onClose(); }} />
+      <div className="animate-fade-in absolute inset-0 bg-black/75 backdrop-blur-md" onClick={requestClose} />
       <div className="animate-scale-in relative flex h-dvh w-full flex-col overflow-hidden bg-[#111114] md:h-[min(780px,90dvh)] md:max-w-6xl md:flex-row md:rounded-3xl md:border md:border-white/[0.1] md:shadow-[0_32px_80px_-20px_rgba(0,0,0,0.9)]">
-        <button ref={closeRef} type="button" aria-label="Close settings" disabled={busy} onClick={onClose} className="absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-white focus-visible:outline-2 focus-visible:outline-sky-400/70 disabled:opacity-40">
+        <button ref={closeRef} type="button" aria-label="Close settings" disabled={busy} onClick={requestClose} className="absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-white focus-visible:outline-2 focus-visible:outline-sky-400/70 disabled:opacity-40">
           <X className="h-4 w-4" />
         </button>
         <div className="shrink-0 border-b border-white/[0.07] md:flex md:w-64 md:flex-col md:overflow-y-auto md:border-b-0 md:border-r md:bg-black/20">
@@ -248,7 +289,7 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
           </header>
           <nav aria-label="Settings sections" className="mx-3 mb-3 grid grid-cols-3 gap-1 rounded-xl border border-white/[0.06] bg-black/30 p-1 md:flex md:flex-col md:border-0 md:bg-transparent md:p-0">
             {sections.map(({ id, label, description, icon: Icon }) => (
-              <button key={id} type="button" aria-pressed={tab === id} disabled={busy || serverStopped} onClick={() => { setTab(id); setNotice(''); setMutationError(''); setConfirmShutdown(false); setShutdownError(''); }} className={`flex min-w-0 items-center justify-center gap-2 rounded-lg px-2 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-sky-400/70 md:justify-start md:gap-3 md:rounded-xl md:px-3 md:py-2.5 ${tab === id ? 'bg-white/[0.12] text-white shadow-sm md:bg-white/[0.08]' : 'text-zinc-500 hover:text-zinc-200 md:hover:bg-white/[0.04]'}`}>
+              <button key={id} type="button" aria-pressed={tab === id} disabled={busy || serverStopped} onClick={() => switchTab(id)} className={`flex min-w-0 items-center justify-center gap-2 rounded-lg px-2 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-sky-400/70 md:justify-start md:gap-3 md:rounded-xl md:px-3 md:py-2.5 ${tab === id ? 'bg-white/[0.12] text-white shadow-sm md:bg-white/[0.08]' : 'text-zinc-500 hover:text-zinc-200 md:hover:bg-white/[0.04]'}`}>
                 <Icon className={`hidden h-4 w-4 shrink-0 min-[400px]:block ${tab === id ? 'text-sky-400' : ''}`} />
                 <span className="min-w-0">
                   <span className="block truncate text-xs font-medium md:text-sm">{label}</span>
@@ -260,13 +301,18 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
         </div>
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {/* Fixed height, so status messages never move the content below. */}
-          <div className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-white/[0.07] px-4 md:h-16 md:pl-5 md:pr-14">
+          {/* Status never moves the content below: it floats over it on phones and sits in a fixed-height header from md up. */}
+          <div className="relative z-10 shrink-0 md:z-auto md:flex md:h-16 md:items-center md:justify-between md:gap-3 md:border-b md:border-white/[0.07] md:pl-5 md:pr-14">
             <h3 className="sr-only shrink-0 text-base font-semibold text-white md:not-sr-only">{activeSection.label}</h3>
-            <div className="flex max-h-12 min-w-0 items-center gap-2 overflow-y-auto text-xs">
-              {busy && <span role="status" className="flex shrink-0 items-center gap-2 text-zinc-500"><Loader2 className="h-3.5 w-3.5 animate-spin" /> <span className={notice || mutationError ? 'sr-only' : ''}>Working…</span></span>}
-              {mutationError && <p role="alert" className="min-w-0 self-start break-wordsrounded-lg border border-rose-400/20 bg-rose-400/10 px-2.5 py-1.5 text-rose-200">{mutationError}</p>}
-              {notice && <p role="status" className="min-w-0 rounded-lg border border-emerald-400/20 bg-emerald-400/10 px-2.5 py-1.5 text-emerald-200">{notice}</p>}
+            <div className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-center gap-2 px-4 pt-2 text-xs md:static md:max-h-12 md:min-w-0 md:items-center md:justify-end md:overflow-y-auto md:p-0">
+              {busy && <span role="status" className="flex shrink-0 items-center gap-2 rounded-lg bg-[#1c1c20] px-2.5 py-1.5 text-zinc-400 shadow-lg md:bg-transparent md:p-0 md:text-zinc-500 md:shadow-none"><Loader2 className="h-3.5 w-3.5 animate-spin" /> <span className={notice || mutationError ? 'sr-only' : ''}>Working…</span></span>}
+              {mutationError && (
+                <div className="pointer-events-auto flex max-h-24 min-w-0 items-start gap-1.5 overflow-y-auto rounded-lg border border-rose-400/20 bg-[#2a171c] px-2.5 py-1.5 text-rose-200 shadow-lg md:max-h-12 md:self-start md:bg-rose-400/10 md:shadow-none">
+                  <p role="alert" className="min-w-0 break-words">{mutationError}</p>
+                  <button type="button" aria-label="Dismiss error" className="shrink-0 rounded opacity-70 hover:opacity-100" onClick={() => setMutationError('')}><X className="h-3.5 w-3.5" /></button>
+                </div>
+              )}
+              {notice && <p role="status" className="min-w-0 rounded-lg border border-emerald-400/20 bg-[#12261f] px-2.5 py-1.5 text-emerald-200 shadow-lg md:bg-emerald-400/10 md:shadow-none">{notice}</p>}
             </div>
           </div>
 
@@ -304,6 +350,7 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
                 onSubmit={saveGeneral}
               />
             )}
+            {config && tab === 'general' && !serverStopped && <ConnectCard info={info} />}
             {config && tab === 'general' && (
               <ServerCard
                 busy={busy}
@@ -339,10 +386,19 @@ export function SettingsModal({ initialTab = 'folders', onClose, onChanged }: Se
           {config && tab === 'general' && !serverStopped && (
             <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-white/[0.07] px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-5">
               <p role="status" className="mr-auto flex items-center gap-2 text-xs text-amber-200">
-                {dirty && <><span className="h-1.5 w-1.5 rounded-full bg-amber-300" /> Unsaved changes</>}
+                {dirty && <><span className="h-1.5 w-1.5 rounded-full bg-amber-300" /> {askingDiscard ? 'Discard changes?' : 'Unsaved changes'}</>}
               </p>
-              <button type="button" className={button} disabled={busy || !dirty} onClick={discardGeneral}>Discard</button>
-              <button type="submit" form={generalFormId} className={primary} disabled={busy || !dirty || !nodeName.trim() || (!!pin && !/^[0-9]{4,}$/.test(pin))}>Save</button>
+              {askingDiscard ? (
+                <>
+                  <button key="keep" type="button" autoFocus className={button} onClick={keepEditing}>Keep editing</button>
+                  <button key="confirm-discard" type="button" className={dangerButton} onClick={onClose}>Discard</button>
+                </>
+              ) : (
+                <>
+                  <button key="revert" type="button" className={button} disabled={busy || !dirty} onClick={discardGeneral}>Discard</button>
+                  <button key="save" type="submit" form={generalFormId} className={primary} disabled={busy || !dirty || !nodeName.trim() || (!!pin && !/^[0-9]{4,}$/.test(pin))}>Save</button>
+                </>
+              )}
             </footer>
           )}
         </div>

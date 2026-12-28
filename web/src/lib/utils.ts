@@ -1,3 +1,5 @@
+import type { InfoResponse } from '../types.ts';
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -65,6 +67,18 @@ export function buildVlcUrl(absoluteUrl: string): string {
 
 export function buildIinaUrl(absoluteUrl: string): string {
   return `iina://weblink?url=${encodeURIComponent(absoluteUrl)}`;
+}
+
+/** Addresses other devices can use to reach this host. */
+export function getShareUrls(info: Pick<InfoResponse, 'urls' | 'mdnsUrl'>): Array<{ label: string; url: string }> {
+  const items = info.urls.map((url) => ({ label: 'LAN', url }));
+  if (info.mdnsUrl && !info.urls.includes(info.mdnsUrl)) {
+    items.push({ label: 'mDNS', url: info.mdnsUrl });
+  }
+  if (items.length === 0) {
+    items.push({ label: 'Local', url: window.location.origin });
+  }
+  return items;
 }
 
 /**

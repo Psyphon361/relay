@@ -304,6 +304,10 @@ export default function App() {
     shows: filteredLibrary?.shows.length ?? 0,
     photos: filteredLibrary?.photos.length ?? 0,
   };
+  const firstRun = info.isLocalHost === true && !info.roots?.length;
+  // An empty tab carries the welcome itself, so the banner only covers tabs that have content.
+  const showWelcomeBanner =
+    firstRun && !!filteredLibrary && (activeTab === 'drop' || counts[activeTab] > 0);
 
   return (
     <div className="relay-canvas flex min-h-screen flex-col">
@@ -321,7 +325,7 @@ export default function App() {
       />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 sm:py-8 2xl:max-w-[110rem]">
-        {info.isLocalHost === true && !info.roots?.length && (
+        {showWelcomeBanner && (
           <section className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-sky-400/20 bg-sky-400/[0.06] p-5 sm:p-6">
             <h1 className="text-base font-semibold text-zinc-100">
               Welcome to Relay — Add your media folders to start sharing
@@ -381,6 +385,7 @@ export default function App() {
                 shows={filteredLibrary.shows}
                 showNodeName={showNodeName}
                 onAddFolders={addFolders}
+                firstRun={firstRun}
                 progressMap={progressMap}
                 onPlay={setPlayingItem}
                 onClearProgress={handleClearProgress}
@@ -393,6 +398,7 @@ export default function App() {
                 shows={filteredLibrary.shows}
                 showNodeName={showNodeName}
                 onAddFolders={addFolders}
+                firstRun={firstRun}
                 progressMap={progressMap}
                 onPlay={setPlayingItem}
                 selectedShowId={selectedShowId}
@@ -407,6 +413,7 @@ export default function App() {
                 albums={filteredLibrary.photoAlbums}
                 showNodeName={showNodeName}
                 onAddFolders={addFolders}
+                firstRun={firstRun}
                 initialPhotoId={pendingPhotoId}
                 onClearInitialPhoto={() => setPendingPhotoId(null)}
               />
@@ -470,6 +477,7 @@ export default function App() {
 
       {settingsTab && info.isLocalHost === true && (
         <SettingsModal
+          info={info}
           initialTab={settingsTab}
           onClose={() => setSettingsTab(null)}
           onChanged={reloadInfo}

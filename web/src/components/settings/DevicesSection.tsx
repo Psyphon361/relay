@@ -24,7 +24,7 @@ export function DevicesSection({ busy, paired, discovered, peersLoading, peersEr
   const peerBusy = busy || peersLoading;
 
   return (
-    <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <section className={`${card} space-y-3`}>
         <div className="flex items-center justify-between gap-2">
           <h4 className={title}>Paired devices</h4>

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Download, FolderPlus, Play, Tv, X } from 'lucide-react';
 import { getProgressPercent } from '../lib/progress.ts';
+import { useScrollLock } from '../lib/scrollLock.ts';
 import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
 import { formatBytes, formatDuration, formatEpisodeCode, normalizeExt } from '../lib/utils.ts';
 import type { MediaItem, PlaybackProgress, Show } from '../types.ts';
@@ -15,6 +16,7 @@ interface ShowsViewProps {
   selectedShowId: string | null;
   onSelectShow: (showId: string | null) => void;
   onAddFolders?: () => void;
+  firstRun?: boolean;
 }
 
 export function ShowsView({
@@ -25,8 +27,20 @@ export function ShowsView({
   selectedShowId,
   onSelectShow,
   onAddFolders,
+  firstRun,
 }: ShowsViewProps) {
   const selectedShow = shows.find((s) => s.id === selectedShowId) ?? null;
+  const drawerOpen = selectedShow !== null;
+  useScrollLock(drawerOpen);
+
+  // Hand focus back to whatever opened the drawer.
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const previousFocus = document.activeElement;
+    return () => {
+      if (previousFocus instanceof HTMLElement) previousFocus.focus();
+    };
+  }, [drawerOpen]);
   const selectedTitle = selectedShow ? parseReleaseName(selectedShow.title).title : '';
   const [activeSeason, setActiveSeason] = useState<number>(0);
 
@@ -64,13 +78,17 @@ export function ShowsView({
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.03] text-zinc-500">
             <Tv className="h-5 w-5" strokeWidth={1.6} />
           </div>
-          <p className="text-sm font-medium text-zinc-300">No shows found</p>
+          <p className="text-sm font-medium text-zinc-300">{firstRun ? 'Welcome to Relay' : 'No shows found'}</p>
           <p className="mt-1 text-xs text-zinc-500">
-            Organize episodes inside your Shows folder and hit Refresh.
+            {firstRun
+              ? 'Add your media folders to start sharing.'
+              : onAddFolders
+                ? 'Add TV episodes to a shared folder and hit Refresh.'
+                : 'Shows shared by the host will show up here.'}
           </p>
           {onAddFolders && (
             <button type="button" onClick={onAddFolders} className="mt-5 inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200">
-              <FolderPlus className="h-4 w-4" /> Add folders
+              <FolderPlus className="h-4 w-4" /> {firstRun ? 'Add media folders' : 'Add folders'}
             </button>
           )}
         </div>

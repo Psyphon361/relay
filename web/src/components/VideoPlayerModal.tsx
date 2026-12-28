@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Check,
@@ -9,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { getProgress, saveProgress } from '../lib/progress.ts';
+import { useScrollLock } from '../lib/scrollLock.ts';
 import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
 import {
   buildIinaUrl,
@@ -32,6 +34,9 @@ interface VideoPlayerModalProps {
   onProgressSaved: () => void;
 }
 
+// Once dismissed, the codec notice stays hidden until the page is reloaded.
+let codecNoticeDismissed = false;
+
 export function VideoPlayerModal({
   item,
   showTitle,
@@ -39,6 +44,7 @@ export function VideoPlayerModal({
   onProgressSaved,
 }: VideoPlayerModalProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const lastSavedRef = useRef<number>(0);
   const hasResumedRef = useRef<boolean>(false);
 
@@ -46,7 +52,7 @@ export function VideoPlayerModal({
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [resumedAt, setResumedAt] = useState<number | null>(null);
   const [selectedSubtitleId, setSelectedSubtitleId] = useState('');
-  const [codecDismissed, setCodecDismissed] = useState(false);
+  const [codecDismissed, setCodecDismissed] = useState(codecNoticeDismissed);
 
   const subtitles = item.subtitles ?? [];
   const crossOrigin = useMemo(() => {
@@ -86,7 +92,6 @@ export function VideoPlayerModal({
     setMediaError(null);
     setResumedAt(null);
     setSelectedSubtitleId('');
-    setCodecDismissed(false);
   }, [item.id]);
 
   useEffect(() => {
@@ -124,14 +129,30 @@ export function VideoPlayerModal({
     setSelectedSubtitleId(id);
   };
 
-  // Lock body scroll while player is open
+  useScrollLock();
+
+  // Take focus while open and hand it back afterwards. The wrapper is focused rather
+  // than a button so that Space still toggles playback.
   useEffect(() => {
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    const previousFocus = document.activeElement;
+    dialogRef.current?.focus();
     return () => {
-      document.body.style.overflow = prev;
+      if (previousFocus instanceof HTMLElement) previousFocus.focus();
     };
   }, []);
+
+  // Escape is handled in the capture phase so overlays underneath never see it.
+  useEffect(() => {
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      persistCurrent(true);
+      onClose();
+    };
+    window.addEventListener('keydown', onEscape, true);
+    return () => window.removeEventListener('keydown', onEscape, true);
+  }, [onClose, item.id]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -142,12 +163,6 @@ export function VideoPlayerModal({
       }
       const video = videoRef.current;
 
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        persistCurrent(true);
-        onClose();
-        return;
-      }
       if (!video) return;
 
       if (e.key === ' ') {
@@ -177,7 +192,7 @@ export function VideoPlayerModal({
 
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [onClose, item.id]);
+  }, [item.id]);
 
   const handleLoadedMetadata = () => {
     if (hasResumedRef.current) return;
@@ -213,9 +228,12 @@ export function VideoPlayerModal({
   const notice = mediaError ?? (codecDismissed ? null : codecWarning?.message);
   const warn = codecWarning?.severity === 'warn';
 
-  return (
+  // Portalled above other overlays (z-50) and below the toast (z-60).
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-6"
+      ref={dialogRef}
+      tabIndex={-1}
+      className="fixed inset-0 z-[55] flex items-center justify-center p-2 outline-none sm:p-6"
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -291,7 +309,10 @@ export function VideoPlayerModal({
             {!mediaError && (
               <button
                 type="button"
-                onClick={() => setCodecDismissed(true)}
+                onClick={() => {
+                  codecNoticeDismissed = true;
+                  setCodecDismissed(true);
+                }}
                 aria-label="Dismiss notice"
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full opacity-70 hover:bg-white/10 hover:opacity-100"
               >
@@ -408,6 +429,7 @@ export function VideoPlayerModal({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

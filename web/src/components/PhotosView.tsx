@@ -21,6 +21,7 @@ interface PhotosViewProps {
   onClearInitialPhoto?: () => void;
   /** Only provided on the host. */
   onAddFolders?: () => void;
+  firstRun?: boolean;
 }
 
 export function PhotosView({
@@ -30,6 +31,7 @@ export function PhotosView({
   initialPhotoId,
   onClearInitialPhoto,
   onAddFolders,
+  firstRun,
 }: PhotosViewProps) {
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string>('__all__');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -227,15 +229,17 @@ export function PhotosView({
             <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.03] text-zinc-500">
               <ImageIcon className="h-5 w-5" strokeWidth={1.6} />
             </div>
-            <p className="text-sm font-medium text-zinc-300">No photos found</p>
+            <p className="text-sm font-medium text-zinc-300">{firstRun ? 'Welcome to Relay' : 'No photos found'}</p>
             <p className="mt-1 text-xs text-zinc-500">
-              {onAddFolders
+              {firstRun
+                ? 'Add your media folders to start sharing.'
+                : onAddFolders
                 ? 'Add a folder with images to your library, or hit Refresh.'
                 : 'Images shared by the host will show up here.'}
             </p>
             {onAddFolders && (
               <button type="button" onClick={onAddFolders} className="mt-5 inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200">
-                <FolderPlus className="h-4 w-4" /> Add folders
+                <FolderPlus className="h-4 w-4" /> {firstRun ? 'Add media folders' : 'Add folders'}
               </button>
             )}
           </div>
