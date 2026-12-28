@@ -263,7 +263,7 @@ func TestConcurrentDefaults(t *testing.T) {
 				return
 			}
 			img, err := jpeg.Decode(bytes.NewReader(data))
-			if err != nil || img.Bounds() != image.Rect(0, 0, 480, 240) {
+			if err != nil || img.Bounds() != image.Rect(0, 0, 640, 320) {
 				t.Errorf("unexpected thumbnail: %v", err)
 			}
 		})

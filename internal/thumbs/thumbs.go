@@ -13,7 +13,6 @@ import (
 	_ "image/png"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -36,10 +35,20 @@ type Generator struct {
 	MaxDimension  int
 	FFmpegPath    string
 
-	once    sync.Once
-	initErr error
-	workers chan struct{}
-	cacheMu sync.Mutex
+	once         sync.Once
+	initErr      error
+	workers      chan struct{}
+	videoWorkers chan struct{}
+	cacheMu      sync.Mutex
+
+	videoMu     sync.Mutex // guards foundFFmpeg, failed and failedOrder
+	foundFFmpeg string
+	failed      map[[32]byte]struct{}
+	failedOrder [][32]byte
+
+	// Replaced by tests; zero values select the defaults.
+	candidates     func() []string
+	attemptTimeout time.Duration
 }
 
 func (g *Generator) initialize() {
@@ -50,10 +59,7 @@ func (g *Generator) initialize() {
 		g.MaxWorkers = 4
 	}
 	if g.MaxDimension <= 0 {
-		g.MaxDimension = 480
-	}
-	if g.FFmpegPath == "" {
-		g.FFmpegPath, _ = exec.LookPath("ffmpeg")
+		g.MaxDimension = 640
 	}
 	if g.CacheDir == "" {
 		g.CacheDir, g.initErr = config.DefaultCacheDir()
@@ -62,6 +68,7 @@ func (g *Generator) initialize() {
 		}
 	}
 	g.workers = make(chan struct{}, g.MaxWorkers)
+	g.videoWorkers = make(chan struct{}, videoWorkerLimit)
 	g.initErr = os.MkdirAll(g.CacheDir, 0700)
 }
 
@@ -99,14 +106,23 @@ func (g *Generator) GetThumbnail(ctx context.Context, root *os.Root, rootID, rel
 	if g.initErr != nil {
 		return nil, g.initErr
 	}
-	key := sha256.Sum256([]byte(fmt.Sprintf("%q\n%q\n%d\n%d", rootID, relPath, info.Size(), info.ModTime().UnixNano())))
+	// Bump the version when output changes so that old cache entries are not reused.
+	key := sha256.Sum256([]byte(fmt.Sprintf("v2\n%d\n%q\n%q\n%d\n%d", g.MaxDimension, rootID, relPath, info.Size(), info.ModTime().UnixNano())))
 	cachePath := filepath.Join(g.CacheDir, fmt.Sprintf("%x.jpg", key))
 	if data, err := g.readCache(cachePath); !errors.Is(err, os.ErrNotExist) {
 		return data, err
 	}
+	workers := g.workers
+	if video {
+		if g.hasFailed(key) {
+			return nil, ErrUnsupported
+		}
+		// Slow video extractions have their own limit so photos are not starved.
+		workers = g.videoWorkers
+	}
 	select {
-	case g.workers <- struct{}{}:
-		defer func() { <-g.workers }()
+	case workers <- struct{}{}:
+		defer func() { <-workers }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -119,7 +135,18 @@ func (g *Generator) GetThumbnail(ctx context.Context, root *os.Root, rootID, rel
 	var img image.Image
 	orientation := 1
 	if video {
-		img, err = g.videoFrame(ctx, file, ext)
+		if g.hasFailed(key) {
+			return nil, ErrUnsupported
+		}
+		path, pathErr := confinedPath(root.Name(), relPath, info)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		var remember bool
+		img, remember, err = g.videoFrame(ctx, path)
+		if remember {
+			g.rememberFailure(key)
+		}
 	} else {
 		if ext == ".jpg" || ext == ".jpeg" {
 			orientation = jpegOrientation(file)
@@ -283,59 +310,6 @@ func orient(img image.Image, orientation int) image.Image {
 		}
 	}
 	return result
-}
-
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (r contextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.r.Read(p)
-}
-
-func (g *Generator) videoFrame(ctx context.Context, source *os.File, ext string) (image.Image, error) {
-	if g.FFmpegPath == "" {
-		return nil, ErrUnsupported
-	}
-	// Copy the already-open source to a private directory for FFmpeg's seekable input.
-	dir, err := os.MkdirTemp(g.CacheDir, ".video-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "input"+ext)
-	tmp, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return nil, err
-	}
-	_, copyErr := io.Copy(tmp, contextReader{ctx, source})
-	if err := errors.Join(copyErr, tmp.Close()); err != nil {
-		return nil, err
-	}
-	filter := fmt.Sprintf("scale=w='min(iw,%d)':h='min(ih,%d)':force_original_aspect_ratio=decrease", g.MaxDimension, g.MaxDimension)
-	for _, seek := range []string{"2", "0"} {
-		attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
-		cmd := exec.CommandContext(attempt, g.FFmpegPath,
-			"-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
-			"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts",
-			"-ss", seek, "-i", path, "-map", "0:v:0", "-frames:v", "1",
-			"-vf", filter, "-threads", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1")
-		data, err := cmd.Output()
-		cancel()
-		if err == nil {
-			if img, _, err := image.Decode(bytes.NewReader(data)); err == nil {
-				return img, nil
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return nil, ErrUnsupported
 }
 
 func (g *Generator) readCache(path string) ([]byte, error) {
