@@ -35,6 +35,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
+	s.rescanIfStale(r.Context())
 	copySnapshot, cfg := s.localSnapshot(false)
 	s.mergePeers(r.Context(), &copySnapshot, cfg.Peers)
 	w.Header().Set("Cache-Control", "no-store")
@@ -72,14 +73,54 @@ func (s *Server) refreshAsync() {
 	}
 }
 
+// rescanIfStale picks up file changes before the library is served. A scan that
+// outlasts rescanWait finishes in the background and the current index is served.
+func (s *Server) rescanIfStale(ctx context.Context) {
+	scanned := s.indexer.Snapshot().ScannedAt
+	s.refreshMu.Lock()
+	run := s.refreshCurrent
+	// A failed scan keeps the old ScannedAt, so the last attempt counts too.
+	if s.lastScanAt.After(scanned) {
+		scanned = s.lastScanAt
+	}
+	if run == nil && (s.refreshStale || time.Since(scanned) >= s.rescanAfter) {
+		run = s.startRefresh()
+	}
+	s.refreshMu.Unlock()
+	if run == nil {
+		return
+	}
+	// Measured from the start of the scan, so a long one delays nobody.
+	remaining := s.rescanWait - time.Since(run.started)
+	if remaining <= 0 {
+		return
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-run.done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// markStale makes the next library request rescan whatever the index's age.
+func (s *Server) markStale() {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	s.refreshStale = true
+}
+
 // startRefresh is called with refreshMu held and starts the shared scan.
 func (s *Server) startRefresh() *refreshRun {
-	run := &refreshRun{done: make(chan struct{})}
+	run := &refreshRun{started: time.Now(), done: make(chan struct{})}
 	s.refreshCurrent = run
+	s.refreshStale = false
 	go func() {
 		run.snapshot, run.err = s.indexer.Refresh(context.Background())
 		s.refreshMu.Lock()
 		defer s.refreshMu.Unlock()
+		s.lastScanAt = time.Now()
 		close(run.done)
 		s.refreshCurrent = nil
 		if s.refreshPending {
@@ -237,6 +278,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	lease, rel, ok := s.resolve(w, rootID, canonical)
 	if !ok {
+		// The index may still list a file that is gone.
+		s.markStale()
 		return
 	}
 	defer lease.Release()

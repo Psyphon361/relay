@@ -15,6 +15,7 @@ interface MoviesViewProps {
   onPlay: (item: MediaItem) => void;
   onClearProgress: (itemId: string) => void;
   allPlayableItems: MediaItem[];
+  onDownload: (item: MediaItem) => void;
   onAddFolders?: () => void;
   firstRun?: boolean;
 }
@@ -28,6 +29,7 @@ export function MoviesView({
   onPlay,
   onClearProgress,
   allPlayableItems,
+  onDownload,
   onAddFolders,
   firstRun,
 }: MoviesViewProps) {
@@ -230,6 +232,10 @@ export function MoviesView({
                   <a
                     href={movie.downloadUrl}
                     download={movie.name}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onDownload(movie);
+                    }}
                     title={`Download ${movie.name}`}
                     aria-label={`Download ${movie.name}`}
                     className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-black/55 text-zinc-200 backdrop-blur-md transition-colors hover:bg-black/80 hover:text-white"
@@ -285,6 +291,10 @@ export function MoviesView({
                   <a
                     href={file.downloadUrl}
                     download={file.name}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onDownload(file);
+                    }}
                     aria-label={`Download ${file.name}`}
                     className="flex shrink-0 items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/[0.18] hover:bg-white/[0.1]"
                   >

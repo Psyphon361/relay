@@ -9,6 +9,7 @@ import {
   Info,
   X,
 } from 'lucide-react';
+import { checkMedia } from '../lib/api.ts';
 import { getProgress, saveProgress } from '../lib/progress.ts';
 import { useScrollLock } from '../lib/scrollLock.ts';
 import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
@@ -32,6 +33,9 @@ interface VideoPlayerModalProps {
   showTitle?: string;
   onClose: () => void;
   onProgressSaved: () => void;
+  onDownload: (item: MediaItem) => void;
+  onFileGone: () => void;
+  onUnreachable: () => void;
 }
 
 // Once dismissed, the codec notice stays hidden until the page is reloaded.
@@ -42,7 +46,12 @@ export function VideoPlayerModal({
   showTitle,
   onClose,
   onProgressSaved,
+  onDownload,
+  onFileGone,
+  onUnreachable,
 }: VideoPlayerModalProps) {
+  // Null once closed, so a late file check reports nothing.
+  const activeIdRef = useRef<string | null>(item.id);
   const videoRef = useRef<HTMLVideoElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const lastSavedRef = useRef<number>(0);
@@ -206,6 +215,30 @@ export function VideoPlayerModal({
     }
   };
 
+  useEffect(() => {
+    activeIdRef.current = item.id;
+    return () => {
+      activeIdRef.current = null;
+    };
+  }, [item.id]);
+
+  // A missing file raises the same media error as an unsupported codec.
+  const handleMediaError = async () => {
+    const state = await checkMedia(item.streamUrl);
+    if (activeIdRef.current !== item.id) return;
+    if (state === 'gone') {
+      setMediaError('This file is no longer available.');
+      onFileGone();
+    } else if (state === 'unreachable') {
+      setMediaError('Could not reach this file. Check the device sharing it, then reopen it.');
+      onUnreachable();
+    } else {
+      setMediaError(
+        `This browser could not play the video. Open it in ${externalPlayers}, or download it.`,
+      );
+    }
+  };
+
   const handleCopyUrl = async () => {
     const ok = await copyText(externalAbsUrl);
     if (ok) {
@@ -337,11 +370,7 @@ export function VideoPlayerModal({
             onTimeUpdate={() => persistCurrent(false)}
             onPause={() => persistCurrent(true)}
             onEnded={() => persistCurrent(true)}
-            onError={() =>
-              setMediaError(
-                `This browser could not play the video. Open it in ${externalPlayers}, or download it.`,
-              )
-            }
+            onError={() => void handleMediaError()}
             className="absolute inset-0 h-full w-full bg-black outline-none"
           >
             {subtitles.map((subtitle) => (
@@ -421,6 +450,10 @@ export function VideoPlayerModal({
             <a
               href={item.downloadUrl}
               download={item.name}
+              onClick={(e) => {
+                e.preventDefault();
+                onDownload(item);
+              }}
               className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
             >
               <Download className="h-3.5 w-3.5" />

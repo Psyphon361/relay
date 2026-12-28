@@ -66,6 +66,7 @@ interface SearchModalProps {
   onPlayVideo: (item: MediaItem) => void;
   onOpenShow: (show: Show) => void;
   onOpenPhoto: (item: MediaItem) => void;
+  onDownload: (item: MediaItem) => void;
 }
 
 export function SearchModal({
@@ -74,6 +75,7 @@ export function SearchModal({
   onPlayVideo,
   onOpenShow,
   onOpenPhoto,
+  onDownload,
 }: SearchModalProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -184,10 +186,7 @@ export function SearchModal({
     } else if (result.type === 'photo' && result.item) {
       onOpenPhoto(result.item);
     } else if (result.type === 'other' && result.item) {
-      const a = document.createElement('a');
-      a.href = result.item.downloadUrl;
-      a.download = result.item.name;
-      a.click();
+      onDownload(result.item);
     }
   };
 

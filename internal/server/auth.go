@@ -19,6 +19,7 @@ const sessionCookie = "relay_session"
 const sessionLifetime = 24 * time.Hour
 const maxSessions = 128
 const streamLifetime = 6 * time.Hour
+const linkRounding = 30 * time.Minute
 
 func randomToken() string {
 	var data [32]byte

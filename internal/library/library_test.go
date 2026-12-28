@@ -156,6 +156,69 @@ func TestIncompleteAndClutterFilesAreSkipped(t *testing.T) {
 	}
 }
 
+func TestUnreadableFoldersAreSkipped(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs directory permissions to be enforced")
+	}
+	index, _, dir := fixture(t, "", "locked/secret.mp4", "open.mp4", "zeta/last.mp4")
+	lock := func(path string) {
+		t.Helper()
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(path, 0700) })
+	}
+	names := func() []string {
+		t.Helper()
+		snapshot, err := index.Refresh(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := []string{}
+		for _, item := range snapshot.Movies {
+			found = append(found, item.RelPath)
+		}
+		return found
+	}
+	lock(filepath.Join(dir, "locked"))
+	if got, want := names(), []string{"open.mp4", "zeta/last.mp4"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("with a locked folder: %v", got)
+	}
+	lock(dir)
+	if got := names(); len(got) != 0 {
+		t.Fatalf("with an unavailable root: %v", got)
+	}
+}
+
+func TestUnavailableRootDoesNotFreezeOthers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an open root cannot be removed")
+	}
+	first, second := t.TempDir(), filepath.Join(t.TempDir(), "drive")
+	if err := os.Mkdir(second, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{NodeID: "node-id", NodeName: "Test node", Roots: []config.RootConfig{
+		{ID: "gone", Name: "Gone", Path: second}, {ID: "kept", Name: "Kept", Path: first},
+	}}
+	roots, err := config.NewRootManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { roots.Close() })
+	index := NewIndexer(cfg, roots)
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(first, "new.mp4"), []byte("media"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := index.Refresh(context.Background())
+	if err != nil || len(snapshot.Movies) != 1 || snapshot.Movies[0].RootID != "kept" {
+		t.Fatalf("scan with a removed root: %v", err)
+	}
+}
+
 func TestRefreshPreservesSnapshots(t *testing.T) {
 	index, roots, dir := fixture(t, "1234", "video.mp4")
 	initial, err := json.Marshal(index.Snapshot())

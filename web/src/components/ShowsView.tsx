@@ -15,6 +15,7 @@ interface ShowsViewProps {
   onPlay: (item: MediaItem) => void;
   selectedShowId: string | null;
   onSelectShow: (showId: string | null) => void;
+  onDownload: (item: MediaItem) => void;
   onAddFolders?: () => void;
   firstRun?: boolean;
 }
@@ -26,6 +27,7 @@ export function ShowsView({
   onPlay,
   selectedShowId,
   onSelectShow,
+  onDownload,
   onAddFolders,
   firstRun,
 }: ShowsViewProps) {
@@ -283,6 +285,10 @@ export function ShowsView({
                         <a
                           href={ep.downloadUrl}
                           download={ep.name}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            onDownload(ep);
+                          }}
                           title={`Download ${ep.name}`}
                           aria-label={`Download ${ep.name}`}
                           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-400 transition-colors hover:border-white/[0.16] hover:bg-white/[0.1] hover:text-white"

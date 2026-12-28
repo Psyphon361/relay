@@ -189,7 +189,9 @@ func TestAuthAndSigning(t *testing.T) {
 			t.Fatal(err)
 		}
 		expiry, _ := strconv.ParseInt(u.Query().Get("exp"), 10, 64)
-		if remaining := expiry - time.Now().Unix(); remaining < 21598 || remaining > 21600 {
+		// Expiry is rounded down to keep links stable between refetches.
+		shortest := int64((streamLifetime - linkRounding) / time.Second)
+		if remaining := expiry - time.Now().Unix(); remaining < shortest-2 || remaining > 21600 {
 			t.Fatalf("expiry: %d", remaining)
 		}
 		if w := request(s, "GET", item.ExternalStreamURL, nil, nil); w.Code != 200 {
@@ -1098,6 +1100,97 @@ func TestDeletePeerRevokesInboundGrant(t *testing.T) {
 			restarted.ConfigPath = s.ConfigPath
 			peerLibrary(restarted, 401)
 		})
+	}
+}
+
+func TestLibraryPicksUpDeletedFiles(t *testing.T) {
+	s, dir := newConfiguredTestServer(t, "node", "1234")
+	s.rescanAfter, s.rescanWait = time.Hour, 10*time.Second
+	for _, name := range []string{"a.mp4", "b.mp4", "c.mp4", "d.mp4"} {
+		writeFile(t, dir, name, "movie")
+	}
+	status, token := grantPeer(t, s, "phone", "Phone")
+	if status != 200 {
+		t.Fatalf("grant: %d", status)
+	}
+	login := request(s, "POST", "/api/v1/auth", strings.NewReader(`{"pin":"1234"}`), nil)
+	cookie := login.Result().Cookies()[0]
+	local := func() library.Snapshot {
+		t.Helper()
+		return decodeResponse[library.Snapshot](t, request(s, "GET", "/api/v1/library", nil, cookie), 200)
+	}
+	peer := func() library.Snapshot {
+		t.Helper()
+		r := httptest.NewRequest("GET", "http://relay.local/api/v1/peer/library", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return decodeResponse[library.Snapshot](t, w, 200)
+	}
+	remove := func(name string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(label string, snapshot library.Snapshot, want int) {
+		t.Helper()
+		if len(snapshot.Movies) != want {
+			t.Fatalf("%s: %d movies, want %d", label, len(snapshot.Movies), want)
+		}
+	}
+	first := local()
+	count("never scanned", first, 4)
+	remove("a.mp4")
+	count("young index", local(), 4)
+	count("young peer index", peer(), 4)
+	s.rescanAfter = 0
+	count("old index", local(), 3)
+	remove("b.mp4")
+	count("old peer index", peer(), 2)
+
+	// A signed request for a vanished file says so and forces the next rescan.
+	s.rescanAfter = time.Hour
+	var link string
+	for _, movie := range peer().Movies {
+		if movie.Name == "c.mp4" {
+			link = movie.StreamURL
+		}
+	}
+	remove("c.mp4")
+	for _, method := range []string{"HEAD", "GET"} {
+		if w := request(s, method, link, nil, nil); w.Code != 404 || w.Header().Get("Access-Control-Allow-Origin") != "*" {
+			t.Fatalf("%s vanished file: %d %v", method, w.Code, w.Header())
+		}
+	}
+	count("after a missing file", peer(), 1)
+}
+
+func TestDeletePeerRevokesSignedLinks(t *testing.T) {
+	s, dir := newConfiguredTestServer(t, "node", "1234")
+	writeFile(t, dir, "movie.mp4", "movie")
+	status, token := grantPeer(t, s, "phone", "Phone")
+	if status != 200 {
+		t.Fatalf("grant: %d", status)
+	}
+	r := httptest.NewRequest("GET", "http://relay.local/api/v1/peer/library", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	movie := decodeResponse[library.Snapshot](t, w, 200).Movies[0]
+	links := []string{movie.StreamURL, movie.DownloadURL, movie.ThumbURL}
+	for _, link := range links {
+		if w := request(s, "GET", link, nil, nil); w.Code != 200 {
+			t.Fatalf("signed link before removal: %d", w.Code)
+		}
+	}
+	if w := loopbackRequest(s, "DELETE", "/api/v1/admin/peers/phone", nil); w.Code != 200 {
+		t.Fatalf("delete peer: %d %s", w.Code, w.Body.String())
+	}
+	for _, link := range links {
+		if w := request(s, "GET", link, nil, nil); w.Code != 401 {
+			t.Fatalf("signed link after removal: %d", w.Code)
+		}
 	}
 }
 

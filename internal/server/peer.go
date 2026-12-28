@@ -223,7 +223,14 @@ func (s *Server) handlePeerLibrary(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	s.rescanIfStale(r.Context())
 	snapshot, _ := s.localSnapshot(true)
+	// Check again after signing: a device removed meanwhile must not get links
+	// made with the rotated secret.
+	if !s.peerAuthenticated(r) {
+		apiError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	writeJSON(w, http.StatusOK, snapshot)
 }
 
@@ -260,7 +267,9 @@ func (s *Server) localSnapshot(peer bool) (library.Snapshot, config.Config) {
 	cfg := s.cfg
 	snapshot := *s.indexer.Snapshot()
 	s.cfgMu.RUnlock()
-	expiry := time.Now().Add(streamLifetime).Unix()
+	// Rounded down so links, and the pages showing them, stay the same between
+	// refetches. It must never round up: validToken caps the lifetime.
+	expiry := time.Now().Truncate(linkRounding).Add(streamLifetime).Unix()
 	copyItems := func(items []library.MediaItem) []library.MediaItem {
 		result := slices.Clone(items)
 		for i := range result {

@@ -76,6 +76,25 @@ export async function refreshLibrary(): Promise<{ ok: boolean; scannedAt: string
   return (await res.json()) as { ok: boolean; scannedAt: string };
 }
 
+/**
+ * Asks whether a media link still has a file behind it. Only a 404 means the file
+ * is gone: offline devices, expired links and server errors are 'unreachable'.
+ */
+export async function checkMedia(url: string): Promise<'ok' | 'gone' | 'unreachable'> {
+  const abort = new AbortController();
+  const timer = window.setTimeout(() => abort.abort(), 8000);
+  try {
+    // A bare HEAD needs no CORS preflight on paired-device links.
+    const res = await fetch(url, { method: 'HEAD', cache: 'no-store', signal: abort.signal });
+    if (res.status === 404) return 'gone';
+    return res.ok ? 'ok' : 'unreachable';
+  } catch {
+    return 'unreachable';
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function adminRequest<T>(path: string, method = 'GET', body?: object): Promise<T> {
   const res = await fetch(`/api/v1/admin/${path}`, {
     method,

@@ -382,6 +382,10 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusInternalServerError, "save_failed")
 			return
 		}
+		// Signed media links the removed device holds must stop working now.
+		s.cfgMu.Lock()
+		rand.Read(s.secret[:])
+		s.cfgMu.Unlock()
 	}
 	if pos >= 0 {
 		next.Peers = slices.Delete(next.Peers, pos, pos+1)

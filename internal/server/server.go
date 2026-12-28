@@ -65,11 +65,19 @@ type Server struct {
 	refreshMu      sync.Mutex
 	refreshCurrent *refreshRun
 	refreshPending bool
+	// refreshStale and lastScanAt are guarded by refreshMu.
+	refreshStale bool
+	lastScanAt   time.Time
+	// rescanAfter is the index age at which a library request rescans, and
+	// rescanWait how long it waits for that scan. Set before serving.
+	rescanAfter time.Duration
+	rescanWait  time.Duration
 	// MaxUploadBytes is the maximum multipart request size. Set before serving.
 	MaxUploadBytes int64
 }
 
 type refreshRun struct {
+	started  time.Time
 	done     chan struct{}
 	snapshot *library.Snapshot
 	err      error
@@ -84,6 +92,7 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 	s := &Server{cfg: cloneConfig(*cfg), roots: roots, indexer: indexer, info: info, thumbs: thumbs, zips: zips,
 		assets: assets, sessions: make(map[string]time.Time), attempts: make(map[string][]time.Time),
 		uploads: make(chan struct{}, 4), MaxUploadBytes: DefaultMaxUploadBytes,
+		rescanAfter: 10 * time.Second, rescanWait: time.Second,
 		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
 		peerTokens: make(map[string]string), peerNames: make(map[string]string),
 		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool)}

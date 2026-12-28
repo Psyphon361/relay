@@ -43,10 +43,13 @@ export function MediaThumb({
 }: MediaThumbProps) {
   // Tracked per source, so a new src starts loading afresh.
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const [loadedPicture, setLoadedPicture] = useState<string | null>(null);
 
+  // Signed links are renewed now and then; the path alone says which picture it
+  // is, so a renewal keeps the image on screen.
+  const picture = src?.split('?')[0];
   const showFallback = !src || failedSrc === src;
-  const loaded = loadedSrc === src;
+  const loaded = loadedPicture === picture;
 
   const Icon =
     kind === 'photo'
@@ -71,12 +74,12 @@ export function MediaThumb({
 
       {!showFallback && (
         <img
-          key={src}
+          key={picture}
           src={src}
           alt={alt}
           loading="lazy"
           decoding="async"
-          onLoad={() => setLoadedSrc(src)}
+          onLoad={() => setLoadedPicture(picture ?? null)}
           onError={() => setFailedSrc(src)}
           className={`relative h-full w-full object-cover transition-all duration-300 ${
             loaded ? 'opacity-100' : 'opacity-0'

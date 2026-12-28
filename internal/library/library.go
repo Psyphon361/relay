@@ -256,12 +256,15 @@ func (i *Indexer) scanRoot(ctx context.Context, cfg *scanConfig, expectedRoot co
 		return fmt.Errorf("root %q configuration changed during scan", rootConfig.ID)
 	}
 	var videos, sidecars []MediaItem
-	err = fs.WalkDir(lease.Root.FS(), ".", func(rel string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
+	// Unreadable or vanished entries are left out rather than failing the scan.
+	// An unavailable root lists nothing, so the other roots still update.
+	err = fs.WalkDir(lease.Root.FS(), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if walkErr != nil {
+			// Only a directory reports an error; entry is nil for the root itself.
+			return fs.SkipDir
 		}
 		if rel == "." {
 			return nil
@@ -278,7 +281,7 @@ func (i *Indexer) scanRoot(ctx context.Context, cfg *scanConfig, expectedRoot co
 		}
 		info, err := entry.Info()
 		if err != nil {
-			return err
+			return nil
 		}
 		if !info.Mode().IsRegular() {
 			return nil

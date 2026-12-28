@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, FolderPlus, Loader2 } from 'lucide-react';
 import {
   ApiError,
+  checkMedia,
   fetchInfo,
   fetchLibrary,
   logout,
@@ -29,6 +30,8 @@ import { ShowsView } from './components/ShowsView.tsx';
 import { TopNav } from './components/TopNav.tsx';
 import { VideoPlayerModal } from './components/VideoPlayerModal.tsx';
 
+const LIBRARY_POLL_MS = 30_000;
+
 interface ToastState {
   kind: 'ok' | 'error';
   message: string;
@@ -45,6 +48,7 @@ export default function App() {
   const [deviceFilter, setDeviceFilter] = useState('');
   const libraryRequest = useRef(0);
   const offlineRetry = useRef<number | undefined>(undefined);
+  const pendingFetches = useRef(0);
 
   const [playingItem, setPlayingItem] = useState<MediaItem | null>(null);
   const [selectedShowId, setSelectedShowId] = useState<string | null>(null);
@@ -72,6 +76,7 @@ export default function App() {
   const clearSession = useCallback(() => {
     libraryRequest.current++;
     window.clearTimeout(offlineRetry.current);
+    offlineRetry.current = undefined;
     setLibrary(null);
     setDeviceFilter('');
     setPlayingItem(null);
@@ -84,10 +89,15 @@ export default function App() {
     setInfo((prev) => (prev ? { ...prev, authRequired: true, authenticated: false } : prev));
   }, []);
 
-  const loadLibraryData = useCallback(async (isRetry = false) => {
+  // A background fetch is silent: it keeps what is on screen if it fails.
+  const loadLibraryData = useCallback(async (isRetry = false, background = false) => {
     const request = ++libraryRequest.current;
-    window.clearTimeout(offlineRetry.current);
-    setLoadError(null);
+    if (!background) {
+      window.clearTimeout(offlineRetry.current);
+      offlineRetry.current = undefined;
+      setLoadError(null);
+    }
+    pendingFetches.current++;
     try {
       const lib = await fetchLibrary();
       if (request !== libraryRequest.current) return;
@@ -98,8 +108,11 @@ export default function App() {
       setSelectedShowId((prev) => lib.shows.some((show) => show.id === prev) ? prev : null);
       setLoadError(null);
       // The server checks an offline device in the background, so look once more shortly after.
-      if (!isRetry && lib.nodes?.some((node) => !node.online)) {
-        offlineRetry.current = window.setTimeout(() => void loadLibraryData(true), 4000);
+      if (!isRetry && !background && lib.nodes?.some((node) => !node.online)) {
+        offlineRetry.current = window.setTimeout(() => {
+          offlineRetry.current = undefined;
+          void loadLibraryData(true);
+        }, 4000);
       }
     } catch (err) {
       if (request !== libraryRequest.current) return;
@@ -107,11 +120,32 @@ export default function App() {
         clearSession();
         return;
       }
-      setLoadError(err instanceof Error ? err.message : 'Failed to load library');
+      if (!background) setLoadError(err instanceof Error ? err.message : 'Failed to load library');
+    } finally {
+      pendingFetches.current--;
     }
   }, [clearSession]);
 
   useEffect(() => () => window.clearTimeout(offlineRetry.current), []);
+
+  // Pick up files added or removed while the page is open.
+  const hasLibrary = library !== null;
+  useEffect(() => {
+    if (!hasLibrary) return;
+    const refetch = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (pendingFetches.current > 0 || offlineRetry.current !== undefined) return;
+      void loadLibraryData(false, true);
+    };
+    const timer = window.setInterval(refetch, LIBRARY_POLL_MS);
+    window.addEventListener('focus', refetch);
+    document.addEventListener('visibilitychange', refetch);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refetch);
+      document.removeEventListener('visibilitychange', refetch);
+    };
+  }, [hasLibrary, loadLibraryData]);
 
   const reloadInfo = useCallback(async () => {
     const infoData = await fetchInfo();
@@ -195,6 +229,35 @@ export default function App() {
       setIsRefreshing(false);
     }
   }, [isRefreshing, loadLibraryData, showToast, clearSession]);
+
+  const handleFileGone = useCallback(async () => {
+    showToast('error', 'This file is no longer available');
+    try {
+      await refreshLibrary();
+    } catch {
+      // The fetch below still picks up whatever the server knows.
+    }
+    await loadLibraryData();
+  }, [showToast, loadLibraryData]);
+
+  const handleDownload = useCallback(
+    async (item: MediaItem) => {
+      // Checked first, so a failure never saves or opens an error page.
+      const state = await checkMedia(item.downloadUrl);
+      if (state === 'ok') {
+        const link = document.createElement('a');
+        link.href = item.downloadUrl;
+        link.download = item.name;
+        link.click();
+      } else if (state === 'gone') {
+        void handleFileGone();
+      } else {
+        showToast('error', 'Could not reach this file. Try again.');
+        void loadLibraryData();
+      }
+    },
+    [handleFileGone, showToast, loadLibraryData],
+  );
 
   const handleUnlocked = useCallback(async () => {
     setInfo((prev) => (prev ? { ...prev, authenticated: true } : prev));
@@ -399,6 +462,7 @@ export default function App() {
                 onPlay={setPlayingItem}
                 onClearProgress={handleClearProgress}
                 allPlayableItems={allPlayableItems}
+                onDownload={handleDownload}
               />
             )}
 
@@ -412,6 +476,7 @@ export default function App() {
                 onPlay={setPlayingItem}
                 selectedShowId={selectedShowId}
                 onSelectShow={setSelectedShowId}
+                onDownload={handleDownload}
               />
             )}
 
@@ -425,6 +490,8 @@ export default function App() {
                 firstRun={firstRun}
                 initialPhotoId={pendingPhotoId}
                 onClearInitialPhoto={() => setPendingPhotoId(null)}
+                onDownload={handleDownload}
+                onFileGone={handleFileGone}
               />
             )}
 
@@ -465,6 +532,9 @@ export default function App() {
           )?.title}
           onClose={() => setPlayingItem(null)}
           onProgressSaved={syncProgress}
+          onDownload={handleDownload}
+          onFileGone={handleFileGone}
+          onUnreachable={loadLibraryData}
         />
       )}
 
@@ -481,6 +551,7 @@ export default function App() {
           onPlayVideo={setPlayingItem}
           onOpenShow={handleOpenShowFromSearch}
           onOpenPhoto={handleOpenPhotoFromSearch}
+          onDownload={handleDownload}
         />
       )}
 

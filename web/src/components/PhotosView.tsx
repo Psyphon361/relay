@@ -9,6 +9,7 @@ import {
   Image as ImageIcon,
   X,
 } from 'lucide-react';
+import { checkMedia } from '../lib/api.ts';
 import { formatBytes } from '../lib/utils.ts';
 import type { MediaItem, PhotoAlbum } from '../types.ts';
 import { MediaThumb } from './MediaThumb.tsx';
@@ -19,6 +20,8 @@ interface PhotosViewProps {
   albums: PhotoAlbum[];
   initialPhotoId?: string | null;
   onClearInitialPhoto?: () => void;
+  onDownload: (item: MediaItem) => void;
+  onFileGone: () => void;
   /** Only provided on the host. */
   onAddFolders?: () => void;
   firstRun?: boolean;
@@ -30,11 +33,15 @@ export function PhotosView({
   albums,
   initialPhotoId,
   onClearInitialPhoto,
+  onDownload,
+  onFileGone,
   onAddFolders,
   firstRun,
 }: PhotosViewProps) {
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string>('__all__');
-  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  // Tracked by id, so files removed from the list don't switch the open photo.
+  // The index is where to land if the open photo itself is removed.
+  const [lightbox, setLightbox] = useState<{ id: string; index: number } | null>(null);
   // Photo whose original the browser could not display, e.g. HEIC.
   const [failedPhotoId, setFailedPhotoId] = useState<string | null>(null);
 
@@ -44,6 +51,23 @@ export function PhotosView({
       (p) => JSON.stringify([p.nodeId, p.rootId, p.album || '']) === selectedAlbumKey,
     );
   }, [photos, selectedAlbumKey]);
+
+  let lightboxIndex: number | null = null;
+  if (lightbox && filteredPhotos.length > 0) {
+    const found = filteredPhotos.findIndex((p) => p.id === lightbox.id);
+    lightboxIndex = found >= 0 ? found : Math.min(lightbox.index, filteredPhotos.length - 1);
+  }
+  const showPhoto = (index: number) => setLightbox({ id: filteredPhotos[index].id, index });
+  const closeLightbox = () => setLightbox(null);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    if (lightboxIndex === null) {
+      closeLightbox();
+    } else if (lightboxIndex !== lightbox.index || filteredPhotos[lightboxIndex].id !== lightbox.id) {
+      showPhoto(lightboxIndex);
+    }
+  }, [lightbox, lightboxIndex, filteredPhotos]);
 
   const activeAlbum = useMemo(() => {
     if (selectedAlbumKey === '__all__') return null;
@@ -55,7 +79,7 @@ export function PhotosView({
   useEffect(() => {
     if (selectedAlbumKey !== '__all__' && !activeAlbum) {
       setSelectedAlbumKey('__all__');
-      setLightboxIndex(null);
+      closeLightbox();
     }
   }, [selectedAlbumKey, activeAlbum]);
 
@@ -65,7 +89,7 @@ export function PhotosView({
     setSelectedAlbumKey('__all__');
     const idx = photos.findIndex((p) => p.id === initialPhotoId);
     if (idx >= 0) {
-      setLightboxIndex(idx);
+      setLightbox({ id: initialPhotoId, index: idx });
     }
     onClearInitialPhoto?.();
   }, [initialPhotoId, photos, onClearInitialPhoto]);
@@ -73,26 +97,16 @@ export function PhotosView({
   // Lightbox keyboard navigation
   useEffect(() => {
     if (lightboxIndex === null) return;
-    if (!filteredPhotos[lightboxIndex]) {
-      setLightboxIndex(null);
-      return;
-    }
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setLightboxIndex(null);
+        closeLightbox();
       } else if (e.key === 'ArrowRight') {
-        setLightboxIndex((prev) =>
-          prev === null ? null : (prev + 1) % filteredPhotos.length,
-        );
+        showPhoto((lightboxIndex + 1) % filteredPhotos.length);
       } else if (e.key === 'ArrowLeft') {
-        setLightboxIndex((prev) =>
-          prev === null
-            ? null
-            : (prev - 1 + filteredPhotos.length) % filteredPhotos.length,
-        );
+        showPhoto((lightboxIndex - 1 + filteredPhotos.length) % filteredPhotos.length);
       }
     };
 
@@ -106,6 +120,13 @@ export function PhotosView({
   const activePhoto =
     lightboxIndex !== null ? filteredPhotos[lightboxIndex] ?? null : null;
   const previewOnly = activePhoto !== null && activePhoto.id === failedPhotoId;
+
+  const handleImageError = (photo: MediaItem) => {
+    setFailedPhotoId(photo.id);
+    void checkMedia(photo.streamUrl).then((state) => {
+      if (state === 'gone') onFileGone();
+    });
+  };
 
   return (
     <div className="space-y-8">
@@ -252,7 +273,7 @@ export function PhotosView({
               <button
                 key={photo.id}
                 type="button"
-                onClick={() => setLightboxIndex(idx)}
+                onClick={() => showPhoto(idx)}
                 className="group relative overflow-hidden rounded-xl border border-white/[0.07] bg-[#111114] focus:ring-2 focus:ring-sky-400/50 focus:outline-none"
               >
                 <MediaThumb
@@ -303,6 +324,10 @@ export function PhotosView({
                 <a
                   href={activePhoto.downloadUrl}
                   download={activePhoto.name}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onDownload(activePhoto);
+                  }}
                   aria-label="Download"
                   className="flex h-9 items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3 sm:px-3.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.16]"
                 >
@@ -311,7 +336,7 @@ export function PhotosView({
                 </a>
                 <button
                   type="button"
-                  onClick={() => setLightboxIndex(null)}
+                  onClick={closeLightbox}
                   aria-label="Close lightbox"
                   className="flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.06] text-zinc-200 transition-colors hover:bg-white/[0.15] hover:text-white"
                 >
@@ -326,7 +351,7 @@ export function PhotosView({
                 key={`${activePhoto.id}:${previewOnly}`}
                 src={previewOnly ? activePhoto.thumbUrl : activePhoto.streamUrl}
                 alt={activePhoto.name}
-                onError={previewOnly ? undefined : () => setFailedPhotoId(activePhoto.id)}
+                onError={previewOnly ? undefined : () => handleImageError(activePhoto)}
                 className="max-h-full max-w-full rounded-lg object-contain shadow-2xl select-none"
               />
               {previewOnly && (
@@ -340,7 +365,7 @@ export function PhotosView({
                   <button
                     type="button"
                     onClick={() =>
-                      setLightboxIndex(
+                      showPhoto(
                         (lightboxIndex - 1 + filteredPhotos.length) %
                           filteredPhotos.length,
                       )
@@ -353,7 +378,7 @@ export function PhotosView({
                   <button
                     type="button"
                     onClick={() =>
-                      setLightboxIndex((lightboxIndex + 1) % filteredPhotos.length)
+                      showPhoto((lightboxIndex + 1) % filteredPhotos.length)
                     }
                     aria-label="Next photo"
                     className="absolute top-1/2 right-2 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-6"
