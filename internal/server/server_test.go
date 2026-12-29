@@ -990,6 +990,89 @@ func TestAdminRootLifecycleAndSettings(t *testing.T) {
 	}
 }
 
+func TestReadOnlyOffPicksUploadFolder(t *testing.T) {
+	s, dir := newConfiguredTestServer(t, "node", "1234")
+	login := request(s, "POST", "/api/v1/auth", strings.NewReader(`{"pin":"1234"}`), nil)
+	if login.Code != 200 || len(login.Result().Cookies()) != 1 {
+		t.Fatalf("login: %d", login.Code)
+	}
+	cookie := login.Result().Cookies()[0]
+	mediaID := s.configSnapshot().Roots[0].ID
+	settings := func(body string) config.Config {
+		t.Helper()
+		return decodeResponse[config.Config](t, loopbackRequest(s, "POST", "/api/v1/admin/settings", strings.NewReader(body)), 200)
+	}
+	uploadStatus := func(name, data string) int {
+		t.Helper()
+		body, contentType := multipartUpload(t, name, data, "")
+		r := httptest.NewRequest("POST", "http://relay.local/api/v1/upload", body)
+		r.Header.Set("Content-Type", contentType)
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	// Read-only host with no upload folder; switching read-only off picks the first shared root.
+	got := settings(`{"readOnly":true,"uploadRootId":""}`)
+	if !got.ReadOnly || got.UploadRootID != "" {
+		t.Fatalf("read-only start: %+v", got)
+	}
+	got = settings(`{"readOnly":false}`)
+	if got.ReadOnly || got.UploadRootID != mediaID {
+		t.Fatalf("read-only off: %+v", got)
+	}
+	stored, err := config.LoadOrInit(s.ConfigPath)
+	if err != nil || stored.UploadRootID != mediaID {
+		t.Fatalf("persisted upload root: %+v %v", stored, err)
+	}
+	if code := uploadStatus("from-readonly.mp4", "new"); code != 201 {
+		t.Fatalf("upload after read-only off: %d", code)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "from-readonly.mp4")); err != nil || string(data) != "new" {
+		t.Fatalf("published upload: %s %v", data, err)
+	}
+
+	// A user who disabled uploads stays disabled: no folder is picked on later settings requests.
+	settings(`{"uploadRootId":""}`)
+	if got = settings(`{"readOnly":false}`); got.UploadRootID != "" {
+		t.Fatalf("already writable, folder picked: %+v", got)
+	}
+	if got = settings(`{"nodeName":"Renamed"}`); got.UploadRootID != "" || got.NodeName != "Renamed" {
+		t.Fatalf("rename picked folder: %+v", got)
+	}
+	if got = settings(`{"readOnly":true}`); got.UploadRootID != "" {
+		t.Fatalf("read-only on: %+v", got)
+	}
+	if got = settings(`{"readOnly":false,"uploadRootId":""}`); got.UploadRootID != "" || got.ReadOnly {
+		t.Fatalf("explicit empty upload root not honoured: %+v", got)
+	}
+
+	// An upload folder chosen earlier is kept, even when it is not the first root.
+	added := t.TempDir()
+	payload, err := json.Marshal(map[string]string{"path": added, "name": "Added"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withAdded := decodeResponse[config.Config](t, loopbackRequest(s, "POST", "/api/v1/admin/roots", bytes.NewReader(payload)), 201)
+	if len(withAdded.Roots) != 2 {
+		t.Fatalf("added root: %+v", withAdded.Roots)
+	}
+	addedID := withAdded.Roots[1].ID
+	settings(`{"readOnly":true,"uploadRootId":"` + addedID + `"}`)
+	if got = settings(`{"readOnly":false}`); got.UploadRootID != addedID {
+		t.Fatalf("chosen upload folder replaced: %+v", got)
+	}
+
+	// No shared roots: switching read-only off changes nothing and does not fail.
+	decodeResponse[config.Config](t, loopbackRequest(s, "DELETE", "/api/v1/admin/roots/"+mediaID, nil), 200)
+	decodeResponse[config.Config](t, loopbackRequest(s, "DELETE", "/api/v1/admin/roots/"+addedID, nil), 200)
+	settings(`{"readOnly":true}`)
+	if got = settings(`{"readOnly":false}`); got.UploadRootID != "" || len(got.Roots) != 0 || got.ReadOnly {
+		t.Fatalf("no roots: %+v", got)
+	}
+}
+
 func TestPINChangesRevokeSignedMedia(t *testing.T) {
 	s, dir := newConfiguredTestServer(t, "node", "1234")
 	writeFile(t, dir, "movie.mp4", "movie")

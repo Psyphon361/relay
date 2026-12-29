@@ -282,7 +282,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.ReadOnly != nil {
+		wasReadOnly := next.ReadOnly
 		next.ReadOnly = *body.ReadOnly
+		// Same rule as startup: a host that had no upload folder while read-only
+		// uses the first shared root once uploads are switched on.
+		if wasReadOnly && !next.ReadOnly && body.UploadRootID == nil && next.UploadRootID == "" && len(next.Roots) > 0 {
+			next.UploadRootID = next.Roots[0].ID
+		}
 	}
 	if body.UploadRootID != nil {
 		next.UploadRootID = *body.UploadRootID
