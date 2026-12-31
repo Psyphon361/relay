@@ -136,10 +136,11 @@ func (s *Server) validateStorage(cfg *config.Config) error {
 		return err
 	}
 	if s.ConfigPath != "" {
-		if err := config.ValidateStorage(s.tokenPath(), cfg); err != nil {
-			return err
+		for _, path := range []string{s.tokenPath(), s.namesPath(), s.identityPath()} {
+			if err := config.ValidateStorage(path, cfg); err != nil {
+				return err
+			}
 		}
-		return config.ValidateStorage(s.namesPath(), cfg)
 	}
 	return nil
 }

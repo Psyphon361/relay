@@ -275,12 +275,18 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	app.ConfigPath = path
 	app.OnShutdown = stop
 	defer app.Close()
+	tlsConfig, err := app.LoadIdentity()
+	if err != nil {
+		return err
+	}
+	split := network.NewSplitListener(listener.(*net.TCPListener), tlsConfig)
+	defer split.Close()
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)
 	printBanner(output, cfg, browserURL, urls, mdnsURL)
 	serveDone := make(chan error, 1)
-	go func() { serveDone <- httpServer.Serve(listener) }()
+	go func() { serveDone <- httpServer.Serve(split) }()
 	if ready != nil {
 		ready(localURL)
 	} else if !opts.noOpen && requestedPort != 0 {

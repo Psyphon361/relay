@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -41,6 +42,29 @@ func (s *Server) namesPath() string {
 		return filepath.Join(filepath.Dir(s.ConfigPath), "relay.peers.labels.json")
 	}
 	return path
+}
+
+func (s *Server) identityPath() string {
+	path := filepath.Join(filepath.Dir(s.ConfigPath), "relay.identity.pem")
+	if strings.EqualFold(filepath.Base(s.ConfigPath), "relay.identity.pem") {
+		return filepath.Join(filepath.Dir(s.ConfigPath), "relay.identity.key.pem")
+	}
+	return path
+}
+
+// LoadIdentity reads or creates the host certificate beside the configuration
+// and returns the TLS settings for the listener. Call it before serving.
+func (s *Server) LoadIdentity() (*tls.Config, error) {
+	cfg := s.configSnapshot()
+	if err := s.validateStorage(&cfg); err != nil {
+		return nil, err
+	}
+	identity, err := federation.LoadOrCreateIdentity(s.identityPath())
+	if err != nil {
+		return nil, err
+	}
+	s.identity = identity
+	return identity.ServerTLSConfig(), nil
 }
 
 // Token storage and pairing mutations are serialized by mutationMu.

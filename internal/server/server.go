@@ -44,6 +44,7 @@ type Server struct {
 	ConfigPath     string
 	PeerClient     *http.Client
 	OnShutdown     func()
+	identity       *federation.Identity // set by LoadIdentity before serving
 	pairing        federation.PairingManager
 	peerTokens     map[string]string
 	peerTokensPath string
@@ -152,7 +153,17 @@ func (s *Server) configSnapshot() config.Config {
 	return s.cfg
 }
 
-func (s *Server) Handler() http.Handler { return s }
+// Handler serves both protocols on the shared port. TLS exists only for paired
+// devices; browsers and media links use plain HTTP.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && !strings.HasPrefix(r.URL.Path, "/api/v1/peer/") {
+			apiError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		s.ServeHTTP(w, r)
+	})
+}
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")

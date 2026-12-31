@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -95,6 +96,25 @@ func TestRunHTTP(t *testing.T) {
 	t.Run("without roots", func(t *testing.T) { testRunHTTP(t, false) })
 }
 
+func TestRunRejectsDamagedIdentity(t *testing.T) {
+	dir := t.TempDir()
+	identity := filepath.Join(dir, "relay.identity.pem")
+	if err := os.WriteFile(identity, []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseFlags([]string{"--config", filepath.Join(dir, "relay.json"), "--cache-dir", t.TempDir(), "--port", "0", "--no-mdns", "--no-open"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = run(t.Context(), opts, io.Discard, func(string) { t.Error("server started with a damaged identity") })
+	if err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Fatalf("damaged identity: %v", err)
+	}
+	if data, err := os.ReadFile(identity); err != nil || string(data) != "damaged" {
+		t.Fatalf("damaged identity was replaced: %q %v", data, err)
+	}
+}
+
 func testRunHTTP(t *testing.T, withRoot bool) {
 	settings := filepath.Join(t.TempDir(), "relay.json")
 	args := []string{"--config", settings, "--cache-dir", t.TempDir(), "--port", "0", "--name", "Test Relay", "--no-mdns", "--no-open"}
@@ -174,6 +194,19 @@ func testRunHTTP(t *testing.T, withRoot bool) {
 	}
 	if !withRoot && len(snapshot.Movies) != 0 {
 		t.Fatalf("unexpected movies: %+v", snapshot.Movies)
+	}
+	// The same port answers TLS, for paired devices only.
+	secure := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	defer secure.CloseIdleConnections()
+	for endpoint, want := range map[string]int{"/api/v1/peer/library": 401, "/api/v1/info": 404, "/api/v1/admin/config": 404, "/": 404} {
+		resp, err := secure.Get("https://" + address.Host + endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want || resp.TLS.Version != tls.VersionTLS13 {
+			t.Fatalf("TLS %s returned %d", endpoint, resp.StatusCode)
+		}
 	}
 	cancel()
 	select {
