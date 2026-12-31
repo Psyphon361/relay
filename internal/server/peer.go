@@ -387,11 +387,8 @@ func (s *Server) probePeer(peer config.PeerConfig) {
 	if s.peerProbing[peer.ID] {
 		return
 	}
-	s.peerProbing[peer.ID] = true
-	s.probes.Add(1)
-	go func() {
-		defer s.probes.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), peerProbeTimeout)
+	started := s.goBackground(func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, peerProbeTimeout)
 		defer cancel()
 		_, online := s.fetchPeer(ctx, peer)
 		s.cfgMu.Lock()
@@ -400,7 +397,10 @@ func (s *Server) probePeer(peer config.PeerConfig) {
 		if online && slices.Contains(s.cfg.Peers, peer) {
 			s.peerOnline[peer.ID] = true
 		}
-	}()
+	})
+	if started {
+		s.peerProbing[peer.ID] = true
+	}
 }
 
 // forgetOfflinePeers makes the next library request wait for every peer again.

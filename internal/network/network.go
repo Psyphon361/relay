@@ -147,8 +147,17 @@ func StartMDNS(instanceName, hostLabel, nodeID string, port int) (shutdown func(
 	if err != nil {
 		return nil, err
 	}
+	return startMDNS(ifaces, instanceName, hostLabel, nodeID, port)
+}
+
+func startMDNS(ifaces []lanInterface, instanceName, hostLabel, nodeID string, port int) (shutdown func(), err error) {
 	var servers []*mdns.Server
 	var startErrors []error
+	stop := func() {
+		for _, server := range servers {
+			_ = server.Shutdown()
+		}
+	}
 	for _, iface := range ifaces {
 		if iface.iface.Flags&net.FlagMulticast == 0 {
 			continue
@@ -159,6 +168,7 @@ func StartMDNS(instanceName, hostLabel, nodeID string, port int) (shutdown func(
 		}
 		service, err := newRelayService(instanceName, hostLabel, nodeID, port, ips)
 		if err != nil {
+			stop()
 			return nil, err
 		}
 		server, err := mdns.NewServer(&mdns.Config{Zone: service, Iface: &iface.iface})
@@ -174,14 +184,7 @@ func StartMDNS(instanceName, hostLabel, nodeID string, port int) (shutdown func(
 		}
 		return nil, errors.New("no multicast-capable LAN interfaces for mDNS")
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			for _, server := range servers {
-				_ = server.Shutdown()
-			}
-		})
-	}, nil
+	return sync.OnceFunc(stop), nil
 }
 
 // RenderASCIIQR renders a compact terminal QR code for a share URL.

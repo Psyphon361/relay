@@ -260,26 +260,21 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	}
 	defer listener.Close()
 	cfg.Port = listener.Addr().(*net.TCPAddr).Port
-	ips, err := network.DetectLANIPs()
-	if err != nil {
-		fmt.Fprintf(output, "Warning: LAN discovery: %v\n", err)
+	monitor := network.NewMonitor(cfg.NodeName, cfg.Hostname, cfg.NodeID, cfg.Port, !opts.noMDNS)
+	defer monitor.Stop()
+	status := monitor.Check()
+	if status.ScanErr != nil {
+		fmt.Fprintf(output, "Warning: LAN discovery: %v\n", status.ScanErr)
 	}
-	urls, mdnsURL := network.BuildShareURLs(ips, cfg.Port, cfg.Hostname)
-	if opts.noMDNS {
-		mdnsURL = ""
-	} else {
-		stop, err := network.StartMDNS(cfg.NodeName, cfg.Hostname, cfg.NodeID, cfg.Port)
-		if err != nil {
-			fmt.Fprintf(output, "Warning: mDNS: %v\n", err)
-			mdnsURL = ""
-		} else {
-			defer stop()
-		}
+	if status.MDNSErr != nil {
+		fmt.Fprintf(output, "Warning: mDNS: %v\n", status.MDNSErr)
 	}
+	urls, mdnsURL := shareURLs(cfg, status)
 	app := server.New(cfg, roots, indexer, server.InfoProvider{URLs: urls, MDNSURL: mdnsURL},
 		&thumbs.Generator{CacheDir: cfg.CacheDir}, archive.Streamer{})
 	app.ConfigPath = path
 	app.OnShutdown = stop
+	defer app.Close()
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)
@@ -293,6 +288,16 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 			fmt.Fprintf(output, "Warning: open browser: %v\n", err)
 		}
 	}
+	// Started last because it also writes to output.
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		watchNetwork(ctx, monitor, app, cfg, output)
+	}()
+	defer func() {
+		stop()
+		<-watchDone
+	}()
 	select {
 	case err := <-serveDone:
 		return err
@@ -309,6 +314,27 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 		return err
 	}
 	return nil
+}
+
+func shareURLs(cfg *config.Config, status network.Status) (urls []string, mdnsURL string) {
+	urls, mdnsURL = network.BuildShareURLs(status.IPs, cfg.Port, cfg.Hostname)
+	if !status.MDNS {
+		mdnsURL = ""
+	}
+	return urls, mdnsURL
+}
+
+// watchNetwork keeps the advertised addresses current until ctx is canceled.
+func watchNetwork(ctx context.Context, monitor *network.Monitor, app *server.Server, cfg *config.Config, output io.Writer) {
+	monitor.Run(ctx, func(status network.Status) {
+		urls, mdnsURL := shareURLs(cfg, status)
+		app.SetInfo(server.InfoProvider{URLs: urls, MDNSURL: mdnsURL})
+		if len(urls) == 0 {
+			fmt.Fprintln(output, "Network changed. LAN: unavailable")
+			return
+		}
+		fmt.Fprintf(output, "Network changed. LAN: %s\n", strings.Join(urls, ", "))
+	})
 }
 
 func openBrowser(url string) error {

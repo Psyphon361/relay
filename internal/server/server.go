@@ -50,9 +50,14 @@ type Server struct {
 	peerNames      map[string]string
 	peerOnline     map[string]bool
 	peerProbing    map[string]bool
+	background     context.Context
+	stopBackground context.CancelFunc
+	backgroundMu   sync.Mutex // guards closed and probes.Add; held on its own
+	closed         bool
 	probes         sync.WaitGroup
 	roots          *config.RootManager
 	indexer        *library.Indexer
+	infoMu         sync.RWMutex // guards info; held on its own
 	info           InfoProvider
 	thumbs         ThumbProvider
 	zips           ZipStreamer
@@ -96,8 +101,43 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
 		peerTokens: make(map[string]string), peerNames: make(map[string]string),
 		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool)}
+	s.background, s.stopBackground = context.WithCancel(context.Background())
 	rand.Read(s.secret[:])
 	return s
+}
+
+// SetInfo replaces the advertised addresses after the network changes.
+func (s *Server) SetInfo(info InfoProvider) {
+	info.URLs = append([]string{}, info.URLs...)
+	s.infoMu.Lock()
+	defer s.infoMu.Unlock()
+	s.info = info
+}
+
+func (s *Server) infoSnapshot() InfoProvider {
+	s.infoMu.RLock()
+	defer s.infoMu.RUnlock()
+	return s.info
+}
+
+// goBackground runs work that outlives a request, unless the server is closed.
+func (s *Server) goBackground(work func(ctx context.Context)) bool {
+	s.backgroundMu.Lock()
+	defer s.backgroundMu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.probes.Go(func() { work(s.background) })
+	return true
+}
+
+// Close cancels background peer work and waits for it to finish.
+func (s *Server) Close() {
+	s.backgroundMu.Lock()
+	s.closed = true
+	s.backgroundMu.Unlock()
+	s.stopBackground()
+	s.probes.Wait()
 }
 
 func cloneConfig(cfg config.Config) config.Config {
@@ -205,7 +245,8 @@ func (s *Server) allowedHost(host string) bool {
 	if net.ParseIP(name) != nil || name == "localhost" || name == strings.TrimSuffix(strings.ToLower(s.configSnapshot().Hostname), ".") {
 		return true
 	}
-	for _, advertised := range append(append([]string{}, s.info.URLs...), s.info.MDNSURL) {
+	info := s.infoSnapshot()
+	for _, advertised := range append(append([]string{}, info.URLs...), info.MDNSURL) {
 		u, err := url.Parse(advertised)
 		if err == nil && name == strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") {
 			return true

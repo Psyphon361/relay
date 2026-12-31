@@ -1558,3 +1558,63 @@ func TestFederatedLibraryAndMedia(t *testing.T) {
 		t.Fatalf("unpair persistence: %v", err)
 	}
 }
+
+func TestNetworkChangeUpdatesShareURLs(t *testing.T) {
+	s, _ := newTestServer(t, "", false)
+	info := func() (urls []string, mdnsURL string) {
+		t.Helper()
+		got := decodeResponse[struct {
+			URLs    []string `json:"urls"`
+			MDNSURL string   `json:"mdnsUrl"`
+		}](t, request(s, "GET", "/api/v1/info", nil, nil), 200)
+		return got.URLs, got.MDNSURL
+	}
+	// Requests keep arriving while the network changes.
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				request(s, "GET", "/api/v1/info", nil, nil)
+			}
+		}
+	}()
+	urls := []string{"http://192.168.1.77:8080"}
+	s.SetInfo(InfoProvider{URLs: urls, MDNSURL: "http://living-room.local:8080"})
+	urls[0] = "changed by the caller"
+	if got, mdnsURL := info(); len(got) != 1 || got[0] != "http://192.168.1.77:8080" || mdnsURL != "http://living-room.local:8080" {
+		t.Fatalf("after an address change: %v %q", got, mdnsURL)
+	}
+	if !s.allowedHost("living-room.local:8080") {
+		t.Fatal("new mDNS host rejected")
+	}
+	s.SetInfo(InfoProvider{})
+	if got, mdnsURL := info(); got == nil || len(got) != 0 || mdnsURL != "" {
+		t.Fatalf("without a network: %v %q", got, mdnsURL)
+	}
+	close(stop)
+	<-done
+}
+
+func TestCloseStopsBackgroundWork(t *testing.T) {
+	s, _ := newTestServer(t, "", false)
+	started := make(chan struct{})
+	var finished bool
+	s.goBackground(func(ctx context.Context) {
+		close(started)
+		<-ctx.Done()
+		finished = true
+	})
+	<-started
+	s.Close()
+	if !finished {
+		t.Fatal("Close returned before background work finished")
+	}
+	if s.goBackground(func(context.Context) { t.Error("work started after Close") }) {
+		t.Fatal("background work accepted after Close")
+	}
+	s.Close()
+}

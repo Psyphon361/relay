@@ -159,6 +159,17 @@ export default function App() {
     }
   }, [clearSession, loadLibraryData]);
 
+  // The host's addresses change with its network, so look again before showing them.
+  const addressesShown = showShare || settingsTab !== null;
+  useEffect(() => {
+    if (!addressesShown) return;
+    let current = true;
+    fetchInfo()
+      .then((infoData) => { if (current) setInfo(infoData); })
+      .catch(() => { /* Keep showing the last known addresses. */ });
+    return () => { current = false; };
+  }, [addressesShown]);
+
   const bootstrap = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
