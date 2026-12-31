@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { FolderOpen, Loader2, MonitorSmartphone, SlidersHorizontal, X } from 'lucide-react';
-import { addAdminRoot, fetchAdminConfig, fetchAdminPeers, fetchHostFS, generatePairCode, pairPeer, removeAdminRoot, shutdownServer, unpairPeer, updateAdminSettings } from '../lib/api.ts';
+import { ApiError, addAdminRoot, fetchAdminConfig, fetchAdminPeers, fetchHostFS, generatePairCode, pairPeer, removeAdminRoot, shutdownServer, unpairPeer, updateAdminSettings } from '../lib/api.ts';
 import type { AdminConfig, AdminPeersResponse, HostFSListing, InfoResponse, PairCodeResponse } from '../types.ts';
 import { DevicesSection } from './settings/DevicesSection.tsx';
 import { ConnectCard, GeneralForm, ServerCard } from './settings/GeneralSection.tsx';
@@ -23,7 +23,15 @@ const sections = [
 ] as const;
 const generalFormId = 'settings-general-form';
 
+const errorMessages: Record<string, string> = {
+  peer_outdated: 'That device runs an older Relay. Update Relay on it, then try again.',
+  code_mismatch: 'That code does not belong to the device at this address. Check the code and the address.',
+  invalid_code: 'That code has expired or was already used. Generate a new one on the other device.',
+  pairing_failed: 'Could not pair with that device. Check its address and that Relay is running on it.',
+};
+
 function errorMessage(error: unknown) {
+  if (error instanceof ApiError && error.code && error.code in errorMessages) return errorMessages[error.code];
   return error instanceof Error ? error.message : 'Unable to connect to Relay.';
 }
 

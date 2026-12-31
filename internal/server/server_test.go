@@ -895,6 +895,9 @@ func newConfiguredTestServer(t *testing.T, node, pin string) (*Server, string) {
 	}
 	s := New(cfg, roots, library.NewIndexer(cfg, roots), InfoProvider{}, testThumb{}, testZip{})
 	s.ConfigPath = path
+	if _, err := s.LoadIdentity(); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		s.refreshMu.Lock()
 		for s.refreshCurrent != nil {
@@ -1132,19 +1135,13 @@ func TestDeletePeerRevokesInboundGrant(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			code := decodeResponse[struct{ Code string }](t, loopbackRequest(s, "POST", "/api/v1/admin/peers/pair-code", nil), 200)
-			body, err := json.Marshal(map[string]string{"code": code.Code, "peerId": peerID, "peerName": "Other"})
-			if err != nil {
-				t.Fatal(err)
+			status, token := grantPeer(t, s, peerID, "Other")
+			if status != 200 {
+				t.Fatalf("grant: %d", status)
 			}
-			grant := decodeResponse[struct{ Token string }](t, request(s, "POST", "/api/v1/peer/pair", bytes.NewReader(body), nil), 200)
 			peerLibrary := func(s *Server, want int) {
 				t.Helper()
-				r := httptest.NewRequest("GET", "http://relay.local/api/v1/peer/library", nil)
-				r.Header.Set("Authorization", "Bearer "+grant.Token)
-				w := httptest.NewRecorder()
-				s.ServeHTTP(w, r)
-				if w.Code != want {
+				if w := tlsRequest(s, "GET", "/api/v1/peer/library", token, "cert "+peerID, nil); w.Code != want {
 					t.Fatalf("peer library: %d, want %d", w.Code, want)
 				}
 			}
@@ -1208,11 +1205,7 @@ func TestLibraryPicksUpDeletedFiles(t *testing.T) {
 	}
 	peer := func() library.Snapshot {
 		t.Helper()
-		r := httptest.NewRequest("GET", "http://relay.local/api/v1/peer/library", nil)
-		r.Header.Set("Authorization", "Bearer "+token)
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
-		return decodeResponse[library.Snapshot](t, w, 200)
+		return decodeResponse[library.Snapshot](t, tlsRequest(s, "GET", "/api/v1/peer/library", token, "cert phone", nil), 200)
 	}
 	remove := func(name string) {
 		t.Helper()
@@ -1260,10 +1253,7 @@ func TestDeletePeerRevokesSignedLinks(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("grant: %d", status)
 	}
-	r := httptest.NewRequest("GET", "http://relay.local/api/v1/peer/library", nil)
-	r.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
+	w := tlsRequest(s, "GET", "/api/v1/peer/library", token, "cert phone", nil)
 	movie := decodeResponse[library.Snapshot](t, w, 200).Movies[0]
 	links := []string{movie.StreamURL, movie.DownloadURL, movie.ThumbURL}
 	for _, link := range links {
@@ -1378,21 +1368,6 @@ func TestSubtitleAndSignedMediaCORS(t *testing.T) {
 	}
 }
 
-type inProcessPeerTransport struct {
-	peer *Server
-}
-
-func (p *inProcessPeerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if p.peer == nil || r.URL.Host != "192.168.1.50:8080" {
-		return nil, errors.New("peer unavailable")
-	}
-	r = r.Clone(r.Context())
-	r.RemoteAddr = "192.168.1.10:12345"
-	w := httptest.NewRecorder()
-	p.peer.ServeHTTP(w, r)
-	return w.Result(), nil
-}
-
 func TestFederatedLibraryAndMedia(t *testing.T) {
 	local, localDir := newConfiguredTestServer(t, "local", "")
 	remote, remoteDir := newConfiguredTestServer(t, "remote", "1234")
@@ -1406,13 +1381,14 @@ func TestFederatedLibraryAndMedia(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	transport := &inProcessPeerTransport{peer: remote}
-	local.PeerClient = &http.Client{Transport: transport}
+	lan := newFakeLAN()
+	lan.serve(t, "192.168.1.50:8080", remote.identity, remote.Handler())
+	local.PeerClient = lan.client()
 	code := decodeResponse[struct {
 		Code      string    `json:"code"`
 		ExpiresAt time.Time `json:"expiresAt"`
 	}](t, loopbackRequest(remote, "POST", "/api/v1/admin/peers/pair-code", nil), 200)
-	if len(code.Code) != 6 || time.Until(code.ExpiresAt) < 4*time.Minute || time.Until(code.ExpiresAt) > 5*time.Minute {
+	if len(code.Code) != 10 || time.Until(code.ExpiresAt) < 4*time.Minute || time.Until(code.ExpiresAt) > 5*time.Minute {
 		t.Fatalf("pairing code expiry or format invalid")
 	}
 	const baseURL = "http://192.168.1.50:8080"
@@ -1426,11 +1402,11 @@ func TestFederatedLibraryAndMedia(t *testing.T) {
 	if w := pair(); w.Code != 201 {
 		t.Fatalf("pairing: %d %s", w.Code, w.Body.String())
 	}
-	replay, err := json.Marshal(map[string]string{"code": code.Code, "peerId": "another", "peerName": "Another"})
+	replay, err := json.Marshal(map[string]string{"code": code.Code[:6], "peerId": "another", "peerName": "Another"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := request(remote, "POST", "/api/v1/peer/pair", bytes.NewReader(replay), nil); w.Code < 400 {
+	if w := tlsRequest(remote, "POST", "/api/v1/peer/pair", "", "cert another", bytes.NewReader(replay)); w.Code != 401 {
 		t.Fatalf("pairing code reused: %d", w.Code)
 	}
 	stored, err := config.LoadOrInit(local.ConfigPath)
@@ -1438,12 +1414,7 @@ func TestFederatedLibraryAndMedia(t *testing.T) {
 		t.Fatalf("peer persistence invalid: %v", err)
 	}
 	peerLibrary := func(s *Server, token string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", baseURL+"/api/v1/peer/library", nil)
-		r.RemoteAddr = "192.168.1.10:12345"
-		r.Header.Set("Authorization", "Bearer "+token)
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
-		return w
+		return tlsRequest(s, "GET", "/api/v1/peer/library", token, string(local.identity.Certificate.Certificate[0]), nil)
 	}
 	if w := peerLibrary(remote, "invalid"); w.Code != 401 {
 		t.Fatalf("invalid bearer token: %d", w.Code)
@@ -1532,7 +1503,7 @@ func TestFederatedLibraryAndMedia(t *testing.T) {
 			t.Fatal("open peer issued unsigned media URL")
 		}
 	}
-	transport.peer = nil
+	lan.remove("192.168.1.50:8080")
 	snapshot = decodeResponse[library.Snapshot](t, request(local, "GET", "/api/v1/library", nil, nil), 200)
 	if len(snapshot.Movies) != 1 || len(snapshot.Nodes) != 2 {
 		t.Fatalf("offline library: %d movies, %+v nodes", len(snapshot.Movies), snapshot.Nodes)

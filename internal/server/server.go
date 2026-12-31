@@ -49,8 +49,11 @@ type Server struct {
 	peerTokens     map[string]string
 	peerTokensPath string
 	peerNames      map[string]string
+	peerCerts      map[string]string // certificate hash each granted device must use
 	peerOnline     map[string]bool
 	peerProbing    map[string]bool
+	peerProblem    map[string]string
+	unknownPeerKey [32]byte // keys fake proofs, so callers cannot test for paired IDs
 	background     context.Context
 	stopBackground context.CancelFunc
 	backgroundMu   sync.Mutex // guards closed and probes.Add; held on its own
@@ -100,10 +103,11 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 		uploads: make(chan struct{}, 4), MaxUploadBytes: DefaultMaxUploadBytes,
 		rescanAfter: 10 * time.Second, rescanWait: time.Second,
 		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
-		peerTokens: make(map[string]string), peerNames: make(map[string]string),
-		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool)}
+		peerTokens: make(map[string]string), peerNames: make(map[string]string), peerCerts: make(map[string]string),
+		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool), peerProblem: make(map[string]string)}
 	s.background, s.stopBackground = context.WithCancel(context.Background())
 	rand.Read(s.secret[:])
+	rand.Read(s.unknownPeerKey[:])
 	return s
 }
 
@@ -214,6 +218,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		method, handler = http.MethodGet, s.handleBrowse
 	case "/api/v1/zip":
 		method, handler, public = http.MethodGet, s.handleZip, true
+	case "/api/v1/peer/hello":
+		method, handler, public = http.MethodPost, s.handlePeerHello, true
 	case "/api/v1/peer/pair":
 		method, handler, public = http.MethodPost, s.handlePeerPair, true
 	case "/api/v1/peer/library":

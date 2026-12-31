@@ -119,6 +119,7 @@ export interface PeerSummary extends DiscoveredPeer {
   online: boolean;
   seesTheirFiles: boolean;
   canSeeYourFiles: boolean;
+  problem?: 'outdated' | 'pair_again';
 }
 
 export interface AdminConfig {
