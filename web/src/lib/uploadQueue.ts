@@ -94,6 +94,37 @@ export function pickNext(items: readonly UploadItem[], ready: (item: UploadItem)
   return waiting.reduce<UploadItem | undefined>((best, item) => (!best || item.size < best.size ? item : best), undefined);
 }
 
+/** One spelling for each subfolder, so that its files stay together. */
+export function cleanFolder(folder: string): string {
+  return folder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+export interface UploadTotals {
+  /** Files that have arrived, out of all that were not cancelled. */
+  done: number;
+  count: number;
+  failed: number;
+  loaded: number;
+  size: number;
+  percent: number;
+}
+
+export function totals(items: readonly UploadItem[]): UploadTotals {
+  const has = (...statuses: UploadStatus[]) => items.filter((item) => statuses.includes(item.status));
+  // Files that stopped are not part of what is still being sent.
+  const sending = has('waiting', 'uploading', 'saving', 'saved');
+  const size = sending.reduce((sum, item) => sum + item.size, 0);
+  const loaded = sending.reduce((sum, item) => sum + item.loaded, 0);
+  return {
+    done: has('saved', 'already').length,
+    count: items.length - has('cancelled').length,
+    failed: has('failed').length,
+    loaded,
+    size,
+    percent: size ? (loaded / size) * 100 : 0,
+  };
+}
+
 /** What a browser reveals about a file. The host compares the same details. */
 const sameFile = (a: UploadItem, b: { name: string; size: number; modified: number; subdir: string }) =>
   a.name === b.name && a.size === b.size && a.modified === b.modified && a.subdir === b.subdir;
@@ -156,7 +187,8 @@ export class UploadQueue {
     return { item, added, file, checked: false, held: false, attempts: 0, progressAt: 0, hidden: false };
   }
 
-  add(files: Iterable<File>, subdir: string) {
+  add(files: Iterable<File>, folder: string) {
+    const subdir = cleanFolder(folder);
     const now = Date.now();
     const touched: Entry[] = [];
     let index = 0;
@@ -194,8 +226,9 @@ export class UploadQueue {
     this.cancelEntries(this.entries.filter((e) => e.item.id === id));
   }
 
-  cancelAll() {
-    this.cancelEntries(this.entries);
+  /** Stops everything unfinished, in one subfolder or in all of them. */
+  cancelAll(subdir?: string) {
+    this.cancelEntries(this.inFolder(subdir));
   }
 
   private cancelEntries(entries: Entry[]) {
@@ -213,9 +246,13 @@ export class UploadQueue {
     this.removeEntries(this.entries.filter((e) => e.item.id === id && e.item.status !== 'saving'));
   }
 
+  private inFolder(subdir: string | undefined) {
+    return subdir === undefined ? this.entries : this.entries.filter((e) => e.item.subdir === subdir);
+  }
+
   /** Removes everything that is not still on its way. */
-  clear() {
-    this.removeEntries(this.entries.filter((e) => !unfinished(e.item.status)));
+  clear(subdir?: string) {
+    this.removeEntries(this.inFolder(subdir).filter((e) => !unfinished(e.item.status)));
   }
 
   private removeEntries(gone: Entry[]) {
@@ -230,8 +267,8 @@ export class UploadQueue {
     this.retryEntries(this.entries.filter((e) => e.item.id === id));
   }
 
-  retryAll(status: 'failed' | 'cancelled') {
-    this.retryEntries(this.entries.filter((e) => e.item.status === status));
+  retryAll(status: 'failed' | 'cancelled', subdir?: string) {
+    this.retryEntries(this.inFolder(subdir).filter((e) => e.item.status === status));
   }
 
   private retryEntries(entries: Entry[]) {

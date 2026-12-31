@@ -1,7 +1,7 @@
 import { useRef, useState, useSyncExternalStore, type DragEvent } from 'react';
 import { FileUp, FolderOpen, UploadCloud, WifiOff, X } from 'lucide-react';
 import { uploads } from '../lib/uploads.ts';
-import { unfinished } from '../lib/uploadQueue.ts';
+import { cleanFolder, totals, unfinished } from '../lib/uploadQueue.ts';
 import { formatBytes, formatSpeed } from '../lib/utils.ts';
 import { UploadList } from './UploadList.tsx';
 
@@ -17,15 +17,13 @@ export function DropView({ targetFolder }: DropViewProps) {
   const { items, bytesPerSec, offline } = useSyncExternalStore(uploads.subscribe, uploads.getSnapshot);
 
   const uploading = items.some((item) => unfinished(item.status));
-  const counted = items.filter((item) => item.status !== 'cancelled');
-  const done = counted.filter((item) => item.status === 'saved' || item.status === 'already');
-  // Files that stopped are not part of what is still being sent.
-  const sending = items.filter((item) => unfinished(item.status) || item.status === 'saved');
-  const total = sending.reduce((sum, item) => sum + item.size, 0);
-  const loaded = sending.reduce((sum, item) => sum + item.loaded, 0);
-  const percent = total ? (loaded / total) * 100 : 0;
+  const { done, count, loaded, size, percent } = totals(items);
+  const [openFolder, setOpenFolder] = useState<string | null>();
 
-  const addFiles = (files: FileList) => uploads.add(Array.from(files), subdir.trim());
+  const addFiles = (files: FileList) => {
+    uploads.add(Array.from(files), subdir);
+    setOpenFolder(cleanFolder(subdir));
+  };
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -57,7 +55,7 @@ export function DropView({ targetFolder }: DropViewProps) {
             Uploads land in{' '}
             <span className="font-medium text-zinc-300">
               {targetFolder}
-              {subdir.trim() && `/${subdir.trim().replace(/^\/+|\/+$/g, '')}`}
+              {cleanFolder(subdir) && `/${cleanFolder(subdir)}`}
             </span>
           </p>
         )}
@@ -138,7 +136,7 @@ export function DropView({ targetFolder }: DropViewProps) {
           <div className="flex items-center justify-between gap-3">
             <p className="flex min-w-0 items-center gap-2 text-sm font-medium text-zinc-100">
               <FileUp className="h-4 w-4 shrink-0 text-sky-400" />
-              <span>{done.length} of {counted.length} {counted.length === 1 ? 'file' : 'files'}</span>
+              <span>{done} of {count} {count === 1 ? 'file' : 'files'}</span>
             </p>
             <button
               type="button"
@@ -164,7 +162,7 @@ export function DropView({ targetFolder }: DropViewProps) {
           </div>
           <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] text-zinc-400">
             <span>
-              {formatBytes(loaded)} / {formatBytes(total)}
+              {formatBytes(loaded)} / {formatBytes(size)}
             </span>
             <div className="flex items-center gap-3">
               <span className="text-sky-300">{formatSpeed(bytesPerSec)}</span>
@@ -179,7 +177,7 @@ export function DropView({ targetFolder }: DropViewProps) {
         </div>
       )}
 
-      {items.length > 0 && <UploadList items={items} />}
+      {items.length > 0 && <UploadList items={items} root={targetFolder ?? ''} open={openFolder} onOpen={setOpenFolder} />}
     </div>
   );
 }

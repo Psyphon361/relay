@@ -71,6 +71,7 @@ Partial downloads (`.part`, `.crdownload`, `.partial`, `.download`, `.tmp` and s
 Drop uploads go to the upload folder. Missing subfolders in the upload path are created. You can add files while others upload, and leave the Drop view meanwhile.
 
 - Files up to 50 MB go first, several at a time. Larger files follow one at a time. Each file is saved as soon as it arrives.
+- Files are grouped by subfolder. Each group has its own progress and can be cancelled on its own. Open a group to see and filter its files.
 - Every file shows its own progress and can be cancelled, retried or removed from the list. Removing a file from the list never deletes it from the host.
 - If the connection is lost, uploads continue when it is back. A file that was interrupted starts again from the beginning.
 - After you reload or reopen the page in the same browser, unfinished files up to 50 MB start again by themselves. The browser keeps a temporary copy of them until they are saved. Pick larger files again to continue; files the host already has are skipped.

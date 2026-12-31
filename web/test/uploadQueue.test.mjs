@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/lib/api.ts';
-import { pickNext, UploadQueue } from '../src/lib/uploadQueue.ts';
+import { pickNext, totals, UploadQueue } from '../src/lib/uploadQueue.ts';
 
 const MB = 1024 * 1024;
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -144,6 +144,37 @@ test('cancel, remove and clear', async () => {
   await tick();
   assert.deepEqual(statuses(queue), {});
   assert.equal(host.running.size, 0);
+});
+
+test('a subfolder can be cancelled, retried and cleared on its own', async () => {
+  const host = fakeHost();
+  const queue = await newQueue(host, null, 2);
+  queue.add([fakeFile('t1'), fakeFile('t2')], 'Trip');
+  queue.add([fakeFile('t3')], ' /Trip/ ');
+  queue.add([fakeFile('f1'), fakeFile('f2')], 'Family');
+  queue.add([fakeFile('m1')], '');
+  await tick();
+  const inFolder = (subdir) => queue.getSnapshot().items.filter((i) => i.subdir === subdir);
+  assert.equal(inFolder('Trip').length, 3);
+  assert.deepEqual([...host.running.keys()], ['t1', 't2']);
+  queue.cancelAll('Trip');
+  await tick();
+  assert.deepEqual(statuses(queue), { t1: 'cancelled', t2: 'cancelled', t3: 'cancelled', f1: 'uploading', f2: 'uploading', m1: 'waiting' });
+  host.running.get('f1').fail('invalid_filename', 400);
+  host.running.get('f2').finish();
+  await tick();
+  assert.deepEqual(totals(inFolder('Family')), { done: 1, count: 2, failed: 1, loaded: MB, size: MB, percent: 100 });
+  // The upload folder itself is a group too, not a way of saying "all".
+  queue.cancelAll('');
+  await tick();
+  queue.retryAll('cancelled', '');
+  queue.retryAll('failed', 'Trip');
+  await tick();
+  assert.deepEqual(statuses(queue), { t1: 'cancelled', t2: 'cancelled', t3: 'cancelled', f1: 'failed', f2: 'saved', m1: 'uploading' });
+  queue.clear('Family');
+  assert.deepEqual(statuses(queue), { t1: 'cancelled', t2: 'cancelled', t3: 'cancelled', m1: 'uploading' });
+  queue.clear();
+  assert.deepEqual(statuses(queue), { m1: 'uploading' });
 });
 
 test('files the host already has are skipped, unless sent anyway', async () => {
