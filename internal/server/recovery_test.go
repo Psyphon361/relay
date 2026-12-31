@@ -1,9 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -215,5 +219,49 @@ func TestRecoveryBackoffAndWake(t *testing.T) {
 	viewer.probes.Wait()
 	if lan.dialCount(movedAddress) != before {
 		t.Fatal("online peer was probed")
+	}
+}
+
+func TestChangePeerAddress(t *testing.T) {
+	viewer, sharer, lan := newConnectedPair(t)
+	lan.remove(sharerAddress)
+	lan.serve(t, movedAddress, sharer.identity, sharer.Handler())
+	lan.serve(t, "192.168.1.60:8080", newTestIdentity(t), sharer.Handler())
+	lan.serve(t, "192.168.1.61:8080", nil, sharer.Handler())
+	lan.forward(t, "192.168.1.62:8080", movedAddress)
+	change := func(id, address string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]string{"id": id, "baseUrl": address})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loopbackRequest(viewer, "POST", "/api/v1/admin/peers/address", bytes.NewReader(body))
+	}
+	for _, tc := range []struct {
+		id, address, code string
+		status            int
+	}{
+		{"sharer", "http://192.168.1.60:8080", "wrong_device", 400},
+		{"sharer", "http://192.168.1.61:8080", "peer_outdated", 400},
+		{"sharer", "http://192.168.1.99:8080", "address_failed", 400},
+		{"sharer", "https://" + movedAddress, "invalid_address", 400},
+		{"sharer", "192.168.1.77", "invalid_address", 400},
+		{"other", "http://" + movedAddress, "not_found", 404},
+	} {
+		if w := change(tc.id, tc.address); w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) {
+			t.Fatalf("%s: %d %s", tc.address, w.Code, w.Body.String())
+		}
+		if peer := savedPeer(t, viewer); peer.BaseURL != sharerURL {
+			t.Fatalf("%s was saved", tc.address)
+		}
+	}
+	// A typed address may be a forwarder; a discovered one may not.
+	for _, address := range []string{"http://192.168.1.62:8080", "http://" + movedAddress} {
+		result := decodeResponse[struct{ Paired []publicPeer }](t, change("sharer", address+"/"), 200).Paired
+		if len(result) != 1 || !result[0].Online || result[0].BaseURL != address || savedPeer(t, viewer).BaseURL != address {
+			t.Fatalf("changed address: %+v", result)
+		}
+		if peer := peerState(t, viewer); !peer.Online {
+			t.Fatalf("peer at %s: %+v", address, peer)
+		}
 	}
 }

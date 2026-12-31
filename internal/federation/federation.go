@@ -112,6 +112,19 @@ func ValidatePeerBaseURL(baseURL string) (*url.URL, error) {
 	return u, nil
 }
 
+// NormalizePeerAddress checks an address typed by the user. Relay does not serve
+// media over TLS, so an https address would pair but never play anything.
+func NormalizePeerAddress(address string) (string, error) {
+	u, err := ValidatePeerBaseURL(address)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "http" {
+		return "", errors.New("peer address must start with http://")
+	}
+	return u.String(), nil
+}
+
 func allowedPeerIP(ip netip.Addr, allowLoopback bool) bool {
 	ip = ip.Unmap()
 	// EC2's IPv6 instance metadata endpoint is within the ULA range.
@@ -294,7 +307,7 @@ func PinPeerURL(baseURL, rawPath string) (string, error) {
 // PairWithPeer exchanges a pairing code for the peer's bearer token. The secret
 // part is sent only to the certificate that the rest of the code belongs to.
 func PairWithPeer(ctx context.Context, client *http.Client, identity *Identity, baseURL, code, localID, localName string) (config.PeerConfig, error) {
-	base, err := ValidatePeerBaseURL(baseURL)
+	baseURL, err := NormalizePeerAddress(baseURL)
 	if err != nil {
 		return config.PeerConfig{}, err
 	}
@@ -330,7 +343,7 @@ func PairWithPeer(ctx context.Context, client *http.Client, identity *Identity, 
 		response.NodeID == localID || strings.TrimSpace(response.NodeName) == "" {
 		return config.PeerConfig{}, errors.New("invalid pairing response")
 	}
-	return config.PeerConfig{ID: response.NodeID, Name: response.NodeName, BaseURL: base.String(), Token: response.Token, CertHash: seen}, nil
+	return config.PeerConfig{ID: response.NodeID, Name: response.NodeName, BaseURL: baseURL, Token: response.Token, CertHash: seen}, nil
 }
 
 // FetchPeerLibrary retrieves a snapshot from a paired Relay. The token is sent

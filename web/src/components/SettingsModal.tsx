@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { FolderOpen, Loader2, MonitorSmartphone, SlidersHorizontal, X } from 'lucide-react';
-import { ApiError, addAdminRoot, fetchAdminConfig, fetchAdminPeers, fetchHostFS, generatePairCode, pairPeer, removeAdminRoot, shutdownServer, unpairPeer, updateAdminSettings } from '../lib/api.ts';
+import { ApiError, addAdminRoot, changePeerAddress, fetchAdminConfig, fetchAdminPeers, fetchHostFS, generatePairCode, pairPeer, removeAdminRoot, shutdownServer, unpairPeer, updateAdminSettings } from '../lib/api.ts';
 import type { AdminConfig, AdminPeersResponse, HostFSListing, InfoResponse, PairCodeResponse } from '../types.ts';
 import { DevicesSection } from './settings/DevicesSection.tsx';
 import { ConnectCard, GeneralForm, ServerCard } from './settings/GeneralSection.tsx';
@@ -27,6 +27,9 @@ const errorMessages: Record<string, string> = {
   peer_outdated: 'That device runs an older Relay. Update Relay on it, then try again.',
   code_mismatch: 'That code does not belong to the device at this address. Check the code and the address.',
   invalid_code: 'That code has expired or was already used. Generate a new one on the other device.',
+  invalid_address: 'Enter an address such as http://192.168.1.50:8080.',
+  wrong_device: 'The device at that address is not the one you paired with. If it is the right device, pair with it again.',
+  address_failed: 'Could not reach the device at that address. Check the address and that Relay is running there.',
   pairing_failed: 'Could not pair with that device. Check its address and that Relay is running on it.',
 };
 
@@ -205,7 +208,7 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
   }, [pairCode]);
 
   const mutate = async (operation: () => Promise<void>, success: string, changed = true) => {
-    if (mutationLock.current) return;
+    if (mutationLock.current) return false;
     mutationLock.current = true;
     setBusy(true);
     setNotice('');
@@ -214,8 +217,10 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
       await operation();
       setNotice(success);
       if (changed) await onChanged();
+      return true;
     } catch (error) {
       setMutationError(errorMessage(error));
+      return false;
     } finally {
       mutationLock.current = false;
       setBusy(false);
@@ -270,6 +275,9 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
   const unpair = (id: string) => void mutate(async () => {
     setPeers(await unpairPeer(id));
   }, 'Device removed.');
+  const changeAddress = (id: string, baseUrl: string) => mutate(async () => {
+    setPeers(await changePeerAddress(id, baseUrl.trim()));
+  }, 'Address changed.');
   const generateCode = () => void mutate(async () => {
     setPairCode(await generatePairCode());
   }, 'Pairing code generated.', false);
@@ -383,6 +391,7 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
                 enteredCode={enteredCode}
                 onRefresh={loadPeers}
                 onUnpair={unpair}
+                onChangeAddress={changeAddress}
                 onGenerateCode={generateCode}
                 onPeerUrlChange={setPeerUrl}
                 onCodeChange={setEnteredCode}

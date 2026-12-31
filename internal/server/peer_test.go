@@ -58,7 +58,7 @@ func TestAdminListsBothPeerDirections(t *testing.T) {
 		}
 		tokens = append(tokens, token)
 	}
-	for _, id := range []string{".", "..", "pair", "pair-code"} {
+	for _, id := range []string{".", "..", "pair", "pair-code", "address"} {
 		if status, _ := grantPeer(t, s, id, "Bad"); status != 400 {
 			t.Fatalf("unremovable peer ID %q: %d", id, status)
 		}

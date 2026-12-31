@@ -15,6 +15,7 @@ interface DevicesSectionProps {
   enteredCode: string;
   onRefresh: () => void;
   onUnpair: (id: string) => void;
+  onChangeAddress: (id: string, baseUrl: string) => Promise<boolean>;
   onGenerateCode: () => void;
   onPeerUrlChange: (value: string) => void;
   onCodeChange: (value: string) => void;
@@ -34,9 +35,14 @@ function removalEffect({ seesTheirFiles, canSeeYourFiles }: PeerSummary) {
   return canSeeYourFiles ? `${stops} File links it already has can keep working for up to 6 hours.` : stops;
 }
 
-export function DevicesSection({ busy, paired, discovered, peersLoading, peersError, pairCode, secondsLeft, peerUrl, enteredCode, onRefresh, onUnpair, onGenerateCode, onPeerUrlChange, onCodeChange, onPair }: DevicesSectionProps) {
+export function DevicesSection({ busy, paired, discovered, peersLoading, peersError, pairCode, secondsLeft, peerUrl, enteredCode, onRefresh, onUnpair, onChangeAddress, onGenerateCode, onPeerUrlChange, onCodeChange, onPair }: DevicesSectionProps) {
   const peerBusy = busy || peersLoading;
   const [removing, setRemoving] = useState<string | null>(null);
+  const [moving, setMoving] = useState<string | null>(null);
+  const [newAddress, setNewAddress] = useState('');
+  const changeAddress = async (id: string) => {
+    if (await onChangeAddress(id, newAddress)) setMoving(null);
+  };
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -68,8 +74,21 @@ export function DevicesSection({ busy, paired, discovered, peersLoading, peersEr
                     {peer.canSeeYourFiles && <span className="flex items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5"><ArrowDownLeft className="h-3 w-3 text-sky-400" /> Can see your files</span>}
                   </p>
                 </div>
-                {removing !== peer.id && <button type="button" className={button} disabled={peerBusy} aria-label={`Remove ${peer.name}`} onClick={() => setRemoving(peer.id)}>Remove</button>}
+                {peer.seesTheirFiles && moving !== peer.id && removing !== peer.id && <button type="button" className={button} disabled={peerBusy} aria-label={`Change address of ${peer.name}`} onClick={() => { setNewAddress(peer.baseUrl); setMoving(peer.id); }}>Change address</button>}
+                {removing !== peer.id && moving !== peer.id && <button type="button" className={button} disabled={peerBusy} aria-label={`Remove ${peer.name}`} onClick={() => setRemoving(peer.id)}>Remove</button>}
               </div>
+              {moving === peer.id && (
+                <form className="space-y-2 rounded-xl border border-white/[0.08] bg-black/20 p-3" onSubmit={event => { event.preventDefault(); if (!peerBusy) void changeAddress(peer.id); }}>
+                  <label className="block space-y-1.5 text-xs text-zinc-400">
+                    <span>New address of {peer.name}</span>
+                    <input className={field} type="url" autoFocus required value={newAddress} placeholder="http://192.168.1.50:8080" disabled={peerBusy} onChange={event => setNewAddress(event.target.value)} />
+                  </label>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" className={button} disabled={busy} onClick={() => setMoving(null)}>Cancel</button>
+                    <button type="submit" className={primary} disabled={peerBusy || !newAddress.trim()}>Save address</button>
+                  </div>
+                </form>
+              )}
               {removing === peer.id && (
                 <div role="group" aria-label={`Remove ${peer.name}?`} className="space-y-2 rounded-xl border border-rose-400/20 bg-rose-400/[0.06] p-3">
                   <p className="text-xs text-zinc-300">{removalEffect(peer)}</p>
