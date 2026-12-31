@@ -12,7 +12,7 @@ type SettingsTab = 'folders' | 'general' | 'devices';
 interface SettingsModalProps {
   info: InfoResponse;
   initialTab?: SettingsTab;
-  onClose: () => void;
+  onClose: (serverStopped: boolean) => void;
   onChanged: () => void | Promise<void>;
 }
 
@@ -91,7 +91,7 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
   const requestClose = () => {
     if (mutationLock.current) return;
     if (!dirty || serverStopped) {
-      onClose();
+      onClose(serverStopped);
       return;
     }
     if (tab !== 'general') switchTab('general');
@@ -408,7 +408,7 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
               {askingDiscard ? (
                 <>
                   <button key="keep" type="button" autoFocus className={button} onClick={keepEditing}>Keep editing</button>
-                  <button key="confirm-discard" type="button" className={dangerButton} onClick={onClose}>Discard</button>
+                  <button key="confirm-discard" type="button" className={dangerButton} onClick={() => onClose(false)}>Discard</button>
                 </>
               ) : (
                 <>

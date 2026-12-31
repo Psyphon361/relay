@@ -21,6 +21,8 @@ export interface InfoResponse {
   uploadRootId?: string;
   roots: RootInfo[];
   isLocalHost?: boolean;
+  /** Set when Settings is on another port, which only this computer can reach. */
+  settingsPort?: number;
 }
 
 export interface SubtitleTrack {

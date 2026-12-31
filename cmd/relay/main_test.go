@@ -115,6 +115,26 @@ func TestRunRejectsDamagedIdentity(t *testing.T) {
 	}
 }
 
+func TestListenSettings(t *testing.T) {
+	first, err := listenSettings(60000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	taken := first.Addr().(*net.TCPAddr)
+	if !taken.IP.IsLoopback() {
+		t.Fatalf("settings listen on %s", taken)
+	}
+	second, err := listenSettings(taken.Port - settingsPortOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if addr := second.Addr().(*net.TCPAddr); !addr.IP.IsLoopback() || addr.Port == taken.Port {
+		t.Fatalf("settings listen on %s", addr)
+	}
+}
+
 func testRunHTTP(t *testing.T, withRoot bool) {
 	settings := filepath.Join(t.TempDir(), "relay.json")
 	args := []string{"--config", settings, "--cache-dir", t.TempDir(), "--port", "0", "--name", "Test Relay", "--no-mdns", "--no-open"}
@@ -195,6 +215,22 @@ func testRunHTTP(t *testing.T, withRoot bool) {
 	if !withRoot && len(snapshot.Movies) != 0 {
 		t.Fatalf("unexpected movies: %+v", snapshot.Movies)
 	}
+	// Settings has its own port, bound to this computer.
+	var local struct {
+		SettingsPort int `json:"settingsPort"`
+	}
+	get("/api/v1/info", &local)
+	settingsURL := "http://127.0.0.1:" + strconv.Itoa(local.SettingsPort)
+	for endpoint, want := range map[string]int{localURL: 403, settingsURL: 200} {
+		resp, err := client.Get(endpoint + "/api/v1/admin/config")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("settings at %s returned %d", endpoint, resp.StatusCode)
+		}
+	}
 	// The same port answers TLS, for paired devices only.
 	secure := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	defer secure.CloseIdleConnections()
@@ -221,7 +257,11 @@ func testRunHTTP(t *testing.T, withRoot bool) {
 		conn.Close()
 		t.Fatal("listener remained open after shutdown")
 	}
-	if !strings.Contains(banner.String(), "http://localhost:"+address.Port()) || !strings.Contains(banner.String(), "PIN required: false") {
+	if conn, err := net.DialTimeout("tcp", strings.TrimPrefix(settingsURL, "http://"), time.Second); err == nil {
+		conn.Close()
+		t.Fatal("settings listener remained open after shutdown")
+	}
+	if !strings.Contains(banner.String(), "http://localhost:"+address.Port()) || !strings.Contains(banner.String(), "Settings: http://localhost:"+strconv.Itoa(local.SettingsPort)) || !strings.Contains(banner.String(), "PIN required: false") {
 		t.Fatalf("unexpected banner: %s", banner.String())
 	}
 	persisted, err := config.LoadOrInit(settings)

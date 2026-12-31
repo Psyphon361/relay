@@ -41,10 +41,11 @@ type Server struct {
 	cfg        config.Config
 	cfgMu      sync.RWMutex
 	mutationMu sync.Mutex
-	// ConfigPath, PeerClient, OnShutdown and Discover may be set before serving requests.
-	ConfigPath string
-	PeerClient *http.Client
-	OnShutdown func()
+	// ConfigPath, PeerClient, OnShutdown, SettingsPort and Discover may be set before serving requests.
+	ConfigPath   string
+	PeerClient   *http.Client
+	OnShutdown   func()
+	SettingsPort int // where SettingsHandler is served
 	// Discover finds Relays on the network. Peers are not recovered without it.
 	Discover       func(ctx context.Context) []network.Announcement
 	identity       *federation.Identity // set by LoadIdentity before serving
@@ -163,17 +164,27 @@ func (s *Server) configSnapshot() config.Config {
 	return s.cfg
 }
 
+// sharedPort marks requests that arrived on the port open to the network.
+type sharedPort struct{}
+
+func onSharedPort(r *http.Request) bool { return r.Context().Value(sharedPort{}) != nil }
+
 // Handler serves both protocols on the shared port. TLS exists only for paired
-// devices; browsers and media links use plain HTTP.
+// devices; browsers and media links use plain HTTP. Settings is served only by
+// SettingsHandler, on its own port.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS != nil && !strings.HasPrefix(r.URL.Path, "/api/v1/peer/") {
 			apiError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		s.ServeHTTP(w, r)
+		s.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sharedPort{}, true)))
 	})
 }
+
+// SettingsHandler also serves Settings. Its listener must accept connections
+// from this computer only.
+func (s *Server) SettingsHandler() http.Handler { return s }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -187,7 +198,7 @@ func apiError(w http.ResponseWriter, status int, code string) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	admin := strings.HasPrefix(r.URL.Path, "/api/v1/admin/") || r.URL.Path == "/api/v1/admin"
-	if admin && !isLoopbackRequest(r) {
+	if admin && (onSharedPort(r) || !isLoopbackRequest(r)) {
 		apiError(w, http.StatusForbidden, "forbidden")
 		return
 	}

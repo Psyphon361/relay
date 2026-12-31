@@ -23,7 +23,7 @@ The library shown here is made-up demo content.
 
 ## Quick start
 
-Double-click the downloaded executable (`relay-windows-amd64.exe` on Windows or `relay-darwin-arm64` on macOS). On macOS you can also use the app bundle built by `scripts/package-macos-app.sh` (see [Build from source](#build-from-source)). Relay opens your browser at `http://localhost:8080` by default. On first run, select **Add media folders**, then use the visual folder picker in Settings to choose the folders you want to share. Configuration is saved for future launches. Settings and filesystem browsing are available only through the host's local loopback address.
+Double-click the downloaded executable (`relay-windows-amd64.exe` on Windows or `relay-darwin-arm64` on macOS). On macOS you can also use the app bundle built by `scripts/package-macos-app.sh` (see [Build from source](#build-from-source)). Relay opens your browser at `http://localhost:8080` by default. On first run, select **Add media folders**, then use the visual folder picker in Settings to choose the folders you want to share. Configuration is saved for future launches. Settings and filesystem browsing are available only on the host itself, on a separate port.
 
 If Windows Defender Firewall prompts you, allow Relay on private networks.
 
@@ -56,7 +56,7 @@ chmod +x relay-darwin-arm64
 
 ## Settings
 
-Open Settings from the web interface on the host's own browser (`http://localhost:8080`). Settings is not available from other devices.
+Open Settings from the web interface on the host's own browser (`http://localhost:8080`). Settings has its own port, `http://localhost:18080` by default, which accepts connections only from the host itself. The port is 10000 above Relay's port. If it is taken, Relay uses a free one and prints it at startup. Do not forward this port.
 
 - **Library**: add and remove shared folders with the folder browser, or enter a path. Choose the upload folder that receives Drop files, or disable uploads.
 - **General**: change the host name, toggle read-only mode, set or clear the access PIN, copy the connection addresses for other devices, and stop the server (**Stop Relay Server**).

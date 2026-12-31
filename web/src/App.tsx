@@ -37,6 +37,11 @@ interface ToastState {
   message: string;
 }
 
+type SettingsTab = 'folders' | 'general' | 'devices';
+
+// Settings lives on its own port. The hash carries the section across.
+const settingsHash = /^#settings-(folders|general|devices)$/;
+
 export default function App() {
   const [info, setInfo] = useState<InfoResponse | null>(null);
   const [library, setLibrary] = useState<LibraryResponse | null>(null);
@@ -55,7 +60,9 @@ export default function App() {
   const [pendingPhotoId, setPendingPhotoId] = useState<string | null>(null);
   const [showShare, setShowShare] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'folders' | 'general' | 'devices' | null>(null);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(
+    () => (settingsHash.exec(window.location.hash)?.[1] as SettingsTab | undefined) ?? null,
+  );
 
   const [progressMap, setProgressMap] = useState<Record<string, PlaybackProgress>>(() =>
     getAllProgress(),
@@ -303,7 +310,16 @@ export default function App() {
   const nodes: NodeSummary[] = library?.nodes ?? [];
   const multiNode = nodes.length > 1;
   const showNodeName = !deviceFilter && nodes.filter((node) => node.online).length > 1;
-  const addFolders = info?.isLocalHost === true ? () => setSettingsTab('folders') : undefined;
+  const openSettings = (tab: SettingsTab) => {
+    if (info?.settingsPort) window.location.assign(`http://${window.location.hostname}:${info.settingsPort}/#settings-${tab}`);
+    else setSettingsTab(tab);
+  };
+  // Go back to the library's own address, where watch progress is stored.
+  const closeSettings = (serverStopped: boolean) => {
+    if (info && !serverStopped) window.location.assign(`http://${window.location.hostname}:${info.port}/`);
+    else setSettingsTab(null);
+  };
+  const addFolders = info?.isLocalHost === true ? () => openSettings('folders') : undefined;
   const filteredLibrary = useMemo(() => {
     if (!library) return null;
     const matchesDevice = (entry: { nodeId?: string }) =>
@@ -402,7 +418,7 @@ export default function App() {
         onRefresh={() => void handleRefresh()}
         isRefreshing={isRefreshing}
         onOpenShare={() => setShowShare(true)}
-        onOpenSettings={() => setSettingsTab('general')}
+        onOpenSettings={() => openSettings('general')}
         onLogout={info.authRequired ? () => void handleLogout() : undefined}
         counts={counts}
       />
@@ -413,7 +429,7 @@ export default function App() {
             <h1 className="text-base font-semibold text-zinc-100">
               Welcome to Relay — Add your media folders to start sharing
             </h1>
-            <button type="button" onClick={() => setSettingsTab('folders')} className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200">
+            <button type="button" onClick={() => openSettings('folders')} className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200">
               <FolderPlus className="h-4 w-4" /> Add media folders
             </button>
           </section>
@@ -565,11 +581,11 @@ export default function App() {
         />
       )}
 
-      {settingsTab && info.isLocalHost === true && (
+      {settingsTab && info.isLocalHost === true && !info.settingsPort && (
         <SettingsModal
           info={info}
           initialTab={settingsTab}
-          onClose={() => setSettingsTab(null)}
+          onClose={closeSettings}
           onChanged={reloadInfo}
         />
       )}

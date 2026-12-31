@@ -836,6 +836,41 @@ func TestLoopbackAdminAndInfo(t *testing.T) {
 	}
 }
 
+func TestSettingsRefusedOnSharedPort(t *testing.T) {
+	s, _ := newConfiguredTestServer(t, "node", "")
+	s.SettingsPort = 18080
+	// Settings must be refused on the shared port even for local requests.
+	send := func(handler http.Handler, method, target string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://localhost:8080"+target, nil)
+		r.RemoteAddr = "127.0.0.1:12345"
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	for _, endpoint := range []struct{ method, path string }{
+		{"GET", "/config"}, {"GET", "/fs"}, {"GET", "/peers"}, {"POST", "/peers/pair-code"}, {"POST", "/shutdown"}, {"GET", ""},
+	} {
+		if w := send(s.Handler(), endpoint.method, "/api/v1/admin"+endpoint.path); w.Code != 403 {
+			t.Fatalf("%+v on the shared port: %d", endpoint, w.Code)
+		}
+	}
+	if w := send(s.SettingsHandler(), "POST", "/api/v1/admin/peers/pair-code"); w.Code != 200 {
+		t.Fatalf("pairing code on the settings port: %d", w.Code)
+	}
+	for _, tc := range []struct {
+		handler http.Handler
+		want    int
+	}{{s.Handler(), 18080}, {s.SettingsHandler(), 0}} {
+		info := decodeResponse[struct {
+			IsLocalHost  bool `json:"isLocalHost"`
+			SettingsPort int  `json:"settingsPort"`
+		}](t, send(tc.handler, "GET", "/api/v1/info"), 200)
+		if !info.IsLocalHost || info.SettingsPort != tc.want {
+			t.Fatalf("info: %+v, want port %d", info, tc.want)
+		}
+	}
+}
+
 func TestAdminShutdown(t *testing.T) {
 	s, _ := newTestServer(t, "1234", false)
 	called := make(chan struct{}, 1)

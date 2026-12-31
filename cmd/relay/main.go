@@ -26,6 +26,8 @@ import (
 	"relay/internal/thumbs"
 )
 
+const settingsPortOffset = 10000
+
 type options struct {
 	dirs      []string
 	uploadDir string
@@ -232,6 +234,17 @@ func loadConfig(opts options) (*config.Config, error) {
 	return cfg, nil
 }
 
+// listenSettings opens the port for Settings, which only this computer can reach.
+// It is predictable so that it can be bookmarked, unless that port is taken.
+func listenSettings(port int) (net.Listener, error) {
+	if port += settingsPortOffset; port <= 65535 {
+		if listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err == nil {
+			return listener, nil
+		}
+	}
+	return net.Listen("tcp4", "127.0.0.1:0")
+}
+
 func run(ctx context.Context, opts options, output io.Writer, ready func(string)) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -286,12 +299,22 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	}
 	split := network.NewSplitListener(listener.(*net.TCPListener), tlsConfig)
 	defer split.Close()
+	settingsListener, err := listenSettings(cfg.Port)
+	if err != nil {
+		return err
+	}
+	defer settingsListener.Close()
+	app.SettingsPort = settingsListener.Addr().(*net.TCPAddr).Port
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	settingsServer := &http.Server{Handler: app.SettingsHandler(), ReadHeaderTimeout: 10 * time.Second}
+	defer settingsServer.Close()
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)
-	printBanner(output, cfg, browserURL, urls, mdnsURL)
+	printBanner(output, cfg, browserURL, "http://localhost:"+strconv.Itoa(app.SettingsPort), urls, mdnsURL)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- httpServer.Serve(split) }()
+	settingsDone := make(chan error, 1)
+	go func() { settingsDone <- settingsServer.Serve(settingsListener) }()
 	if ready != nil {
 		ready(localURL)
 	} else if !opts.noOpen && requestedPort != 0 {
@@ -312,10 +335,13 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	select {
 	case err := <-serveDone:
 		return err
+	case err := <-settingsDone:
+		return err
 	case <-ctx.Done():
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	_ = settingsServer.Shutdown(shutdownCtx)
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		_ = httpServer.Close()
 		<-serveDone
@@ -367,8 +393,8 @@ func openBrowser(url string) error {
 	return nil
 }
 
-func printBanner(output io.Writer, cfg *config.Config, localURL string, urls []string, mdnsURL string) {
-	fmt.Fprintf(output, "Relay — %s\nLocal: %s\n", cfg.NodeName, localURL)
+func printBanner(output io.Writer, cfg *config.Config, localURL, settingsURL string, urls []string, mdnsURL string) {
+	fmt.Fprintf(output, "Relay — %s\nLocal: %s\nSettings: %s (this computer only)\n", cfg.NodeName, localURL, settingsURL)
 	if len(urls) == 0 {
 		fmt.Fprintln(output, "LAN: unavailable")
 	}
