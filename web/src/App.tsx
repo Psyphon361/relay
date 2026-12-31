@@ -20,6 +20,7 @@ import type {
   TabId,
 } from './types.ts';
 import { DropView } from './components/DropView.tsx';
+import { rootNamer } from './lib/folders.ts';
 import { uploads } from './lib/uploads.ts';
 import { MoviesView } from './components/MoviesView.tsx';
 import { PhotosView } from './components/PhotosView.tsx';
@@ -334,6 +335,9 @@ export default function App() {
     };
   }, [library, deviceFilter]);
 
+  const roots = info?.roots;
+  const rootName = useMemo(() => rootNamer(nodeId ?? '', roots ?? [], library?.photoAlbums ?? []), [nodeId, roots, library]);
+
   const allPlayableItems = useMemo<MediaItem[]>(() => {
     if (!filteredLibrary) return [];
     const items: MediaItem[] = [...filteredLibrary.movies];
@@ -469,6 +473,7 @@ export default function App() {
             {activeTab === 'movies' && (
               <MoviesView
                 movies={filteredLibrary.movies}
+                rootName={rootName}
                 other={filteredLibrary.other}
                 shows={filteredLibrary.shows}
                 showNodeName={showNodeName}
@@ -485,6 +490,7 @@ export default function App() {
             {activeTab === 'shows' && (
               <ShowsView
                 shows={filteredLibrary.shows}
+                rootName={rootName}
                 showNodeName={showNodeName}
                 onAddFolders={addFolders}
                 firstRun={firstRun}
@@ -500,6 +506,7 @@ export default function App() {
               <PhotosView
                 key={deviceFilter}
                 photos={filteredLibrary.photos}
+                rootName={rootName}
                 albums={filteredLibrary.photoAlbums}
                 showNodeName={showNodeName}
                 onAddFolders={addFolders}

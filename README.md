@@ -66,6 +66,12 @@ Open Settings from the web interface on the host's own browser (`http://localhos
 
 Relay rescans the shared folders when the library is loaded, so files added or deleted on disk appear without a restart. The Refresh button forces a scan at any time.
 
+Choose a layout at the top of each page. It is remembered for that page on that device.
+
+- **Grid** shows large pictures.
+- **List** shows one row per file with its folder, size and date, and can be sorted by any of them.
+- **Folders**, on Movies and Photos, shows the folders the files are stored in. Subfolders come first, followed by the first two rows of the folder's own files.
+
 Partial downloads (`.part`, `.crdownload`, `.partial`, `.download`, `.tmp` and similar), `.nfo` files, `Thumbs.db` and `desktop.ini` are hidden from the library.
 
 Drop uploads go to the upload folder. Missing subfolders in the upload path are created. You can add files while others upload, and leave the Drop view meanwhile.
