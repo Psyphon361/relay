@@ -12,8 +12,10 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"relay/internal/config"
 )
@@ -97,13 +99,54 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-func uploadReadError(w http.ResponseWriter, err error) {
+// uploadCopyError reports a failed copy from the network to disk. Only the disk
+// side returns a PathError.
+func uploadCopyError(w http.ResponseWriter, err error) {
 	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
+	var disk *fs.PathError
+	switch {
+	case errors.As(err, &tooLarge):
 		apiError(w, http.StatusRequestEntityTooLarge, "upload_too_large")
+	case errors.As(err, &disk):
+		uploadDiskError(w, err)
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		apiError(w, http.StatusRequestTimeout, "upload_stalled")
+	default:
+		apiError(w, http.StatusBadRequest, "invalid_upload")
+	}
+}
+
+func uploadDiskError(w http.ResponseWriter, err error) {
+	if diskFull(err) {
+		apiError(w, http.StatusInsufficientStorage, "disk_full")
 		return
 	}
-	apiError(w, http.StatusBadRequest, "invalid_upload")
+	apiError(w, http.StatusInternalServerError, "upload_failed")
+}
+
+func diskFull(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) ||
+		// ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL and ERROR_DISK_QUOTA_EXCEEDED.
+		(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(39)) ||
+			errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(1295))))
+}
+
+// idleBody ends an upload whose sender has gone silent. Any progress postpones
+// the deadline, so a slow upload can take as long as it needs.
+type idleBody struct {
+	io.ReadCloser
+	control *http.ResponseController
+	limit   time.Duration
+	set     time.Time
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	// Reads are small, so moving the deadline each time would be wasteful.
+	if now := time.Now(); now.Sub(b.set) > b.limit/10 {
+		b.set = now
+		_ = b.control.SetReadDeadline(now.Add(b.limit))
+	}
+	return b.ReadCloser.Read(p)
 }
 
 type createdDir struct {
@@ -302,7 +345,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "invalid_upload")
 		return
 	}
-	r.Body = &multipartBody{ReadCloser: r.Body, marker: []byte("\n--" + params["boundary"] + "--")}
+	idle := &idleBody{ReadCloser: r.Body, control: http.NewResponseController(w), limit: s.uploadIdle}
+	r.Body = &multipartBody{ReadCloser: idle, marker: []byte("\n--" + params["boundary"] + "--")}
 	reader, err := r.MultipartReader()
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "invalid_upload")
@@ -311,6 +355,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	subdir := query.Get("subdir")
 	subdirSet := query.Has("subdir")
+	// Sent with single files, so that the host can recognize them later.
+	modified, modifiedErr := strconv.ParseInt(query.Get("modified"), 10, 64)
+	hasModified := modifiedErr == nil
 	var target *os.Root
 	var canonical string
 	var staged []stagedUpload
@@ -349,7 +396,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		if err != nil {
-			apiError(w, http.StatusInternalServerError, "upload_failed")
+			uploadDiskError(w, err)
 			return false
 		}
 		return true
@@ -363,7 +410,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if err != nil {
-			uploadReadError(w, err)
+			uploadCopyError(w, err)
 			return
 		}
 		if partCount >= maxUploadParts {
@@ -373,7 +420,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		if part.FormName() == "subdir" && part.FileName() == "" {
 			data, err := io.ReadAll(io.LimitReader(contextReader{r.Context(), part}, 4097))
 			if err != nil {
-				uploadReadError(w, err)
+				uploadCopyError(w, err)
 				return
 			}
 			if len(data) > 4096 || (subdirSet && subdir != string(data)) {
@@ -404,10 +451,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		if stageRoot == nil {
 			stageRoot = root
 		}
-		item := stagedUpload{root: stageRoot, stage: ".relay-part-" + randomToken(), name: name}
+		item := stagedUpload{root: stageRoot, stage: newStageName(), name: name}
 		file, err := stageRoot.OpenFile(item.stage, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 		if err != nil {
-			apiError(w, http.StatusInternalServerError, "upload_failed")
+			uploadDiskError(w, err)
 			return
 		}
 		staged = append(staged, item)
@@ -418,15 +465,18 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		closeErr := file.Close()
 		if copyErr != nil {
-			uploadReadError(w, copyErr)
+			uploadCopyError(w, copyErr)
 			return
 		}
-		if syncErr != nil || closeErr != nil {
-			apiError(w, http.StatusInternalServerError, "upload_failed")
+		if err := errors.Join(syncErr, closeErr); err != nil {
+			uploadDiskError(w, err)
 			return
 		}
 		staged[len(staged)-1].size = size
 	}
+	// Everything has arrived. A deadline left in place would cancel the request
+	// while large files are still being saved.
+	_ = idle.control.SetReadDeadline(time.Time{})
 	if len(staged) == 0 || r.Context().Err() != nil {
 		apiError(w, http.StatusBadRequest, "invalid_upload")
 		return
@@ -445,9 +495,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		if item.root == target {
 			continue
 		}
-		stage := ".relay-part-" + randomToken()
+		stage := newStageName()
 		if err := copyUpload(r.Context(), item, target, stage); err != nil {
-			apiError(w, http.StatusInternalServerError, "upload_failed")
+			uploadDiskError(w, err)
 			return
 		}
 		if err := item.root.Remove(item.stage); err != nil {
@@ -481,13 +531,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if err != nil {
-				apiError(w, http.StatusInternalServerError, "upload_failed")
+				uploadDiskError(w, err)
 				return
 			}
 			if item.root.Remove(item.stage) == nil {
 				staged[i].stage = ""
 			}
 			uploaded = append(uploaded, uploadedFile{name, rel, item.size})
+			if hasModified && len(staged) == 1 {
+				s.rememberUpload(root, uploadKey{cfg.UploadRootID, canonical, item.name, item.size, modified}, rel)
+			}
 			break
 		}
 	}

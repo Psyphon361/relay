@@ -67,7 +67,7 @@ func (s *Server) writeAdminConfigLocked(w http.ResponseWriter, status int) {
 	writeJSON(w, status, map[string]any{
 		"nodeId": cfg.NodeID, "nodeName": cfg.NodeName, "hostname": cfg.Hostname,
 		"port": cfg.Port, "readOnly": cfg.ReadOnly, "hasPin": cfg.PIN != "",
-		"uploadRootId": cfg.UploadRootID, "roots": cfg.Roots, "peers": s.pairedPeers(cfg),
+		"uploadRootId": cfg.UploadRootID, "uploadParallel": cfg.UploadParallel, "roots": cfg.Roots, "peers": s.pairedPeers(cfg),
 	})
 }
 
@@ -136,10 +136,11 @@ func (s *Server) validateStorage(cfg *config.Config) error {
 		return err
 	}
 	if s.ConfigPath != "" {
-		if err := config.ValidateStorage(s.tokenPath(), cfg); err != nil {
-			return err
+		for _, path := range []string{s.tokenPath(), s.namesPath(), s.uploadLogPath()} {
+			if err := config.ValidateStorage(path, cfg); err != nil {
+				return err
+			}
 		}
-		return config.ValidateStorage(s.namesPath(), cfg)
 	}
 	return nil
 }
@@ -262,11 +263,12 @@ func (s *Server) handleDeleteRoot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		NodeName     *string `json:"nodeName"`
-		ReadOnly     *bool   `json:"readOnly"`
-		UploadRootID *string `json:"uploadRootId"`
-		PIN          *string `json:"pin"`
-		ClearPIN     bool    `json:"clearPin"`
+		NodeName       *string `json:"nodeName"`
+		ReadOnly       *bool   `json:"readOnly"`
+		UploadRootID   *string `json:"uploadRootId"`
+		UploadParallel *int    `json:"uploadParallel"`
+		PIN            *string `json:"pin"`
+		ClearPIN       bool    `json:"clearPin"`
 	}
 	if !decodeAdmin(w, r, &body) {
 		return
@@ -294,6 +296,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		next.UploadRootID = *body.UploadRootID
 		if next.UploadRootID != "" && !slices.ContainsFunc(next.Roots, func(root config.RootConfig) bool { return root.ID == next.UploadRootID }) {
 			apiError(w, http.StatusBadRequest, "invalid_upload_root")
+			return
+		}
+	}
+	if body.UploadParallel != nil {
+		next.UploadParallel = *body.UploadParallel
+		if next.UploadParallel < 1 || next.UploadParallel > config.MaxUploadParallel {
+			apiError(w, http.StatusBadRequest, "invalid_upload_parallel")
 			return
 		}
 	}

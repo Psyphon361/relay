@@ -280,6 +280,7 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 		&thumbs.Generator{CacheDir: cfg.CacheDir}, archive.Streamer{})
 	app.ConfigPath = path
 	app.OnShutdown = stop
+	go app.CleanUploads(ctx)
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)

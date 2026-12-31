@@ -35,6 +35,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if uploadEnabled {
 		info["uploadRootId"] = cfg.UploadRootID
+		info["uploadParallel"] = cfg.UploadParallel
 	}
 	writeJSON(w, http.StatusOK, info)
 }
