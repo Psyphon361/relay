@@ -544,37 +544,13 @@ func containsPeer(peers []config.PeerConfig, peer config.PeerConfig) bool {
 	return slices.ContainsFunc(peers, func(p config.PeerConfig) bool { return samePeer(p, peer) })
 }
 
-// rememberPeerCert verifies a peer paired before certificates existed and saves
-// its certificate. The token is not sent until this has succeeded.
-func (s *Server) rememberPeerCert(ctx context.Context, peer config.PeerConfig) (config.PeerConfig, error) {
-	verified, err := federation.VerifyPeer(ctx, s.PeerClient, s.identity, peer, s.configSnapshot().NodeID)
-	if err != nil {
-		return peer, err
-	}
-	s.mutationMu.Lock()
-	defer s.mutationMu.Unlock()
-	next := cloneConfig(s.configSnapshot())
-	i := slices.IndexFunc(next.Peers, func(p config.PeerConfig) bool { return samePeer(p, peer) })
-	if i < 0 {
-		return peer, errors.New("peer changed during verification")
-	}
-	// Another request may have finished first.
-	if saved := next.Peers[i].CertHash; saved != "" && saved != verified.CertHash {
-		return peer, federation.ErrCertificateChanged
-	} else if saved == "" {
-		next.Peers[i].CertHash = verified.CertHash
-		if err := s.commitConfig(next, false, false); err != nil {
-			return peer, err
-		}
-	}
-	return next.Peers[i], nil
-}
-
 // fetchPeer returns a peer's snapshot only if it is safe to merge.
 func (s *Server) fetchPeer(ctx context.Context, peer config.PeerConfig) (library.Snapshot, error) {
+	// A peer paired before certificates existed proves itself before it is sent
+	// the token.
 	if peer.CertHash == "" {
 		var err error
-		if peer, err = s.rememberPeerCert(ctx, peer); err != nil {
+		if peer, err = s.confirmPeer(ctx, peer, peer.BaseURL, false); err != nil {
 			return library.Snapshot{}, err
 		}
 	}
@@ -630,6 +606,9 @@ func (s *Server) probePeer(peer config.PeerConfig) {
 		}
 		if err == nil {
 			s.peerOnline[peer.ID] = true
+			delete(s.recovery, peer.ID)
+		} else {
+			s.recoverPeer(peer)
 		}
 		s.setPeerProblem(peer, err)
 	})
@@ -638,11 +617,13 @@ func (s *Server) probePeer(peer config.PeerConfig) {
 	}
 }
 
-// forgetOfflinePeers makes the next library request wait for every peer again.
+// forgetOfflinePeers makes the next library request wait for every peer again
+// and searches for the missing ones without delay.
 func (s *Server) forgetOfflinePeers() {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	maps.DeleteFunc(s.peerOnline, func(_ string, online bool) bool { return !online })
+	clear(s.recovery)
 }
 
 var errPeerSkipped = errors.New("peer is known to be offline")
@@ -689,6 +670,11 @@ func (s *Server) mergePeers(ctx context.Context, snapshot *library.Snapshot, pee
 		if !result.skipped && (online || ctx.Err() == nil) && containsPeer(s.cfg.Peers, peer) {
 			s.peerOnline[peer.ID] = online
 			s.setPeerProblem(peer, result.err)
+			if online {
+				delete(s.recovery, peer.ID)
+			} else {
+				s.recoverPeer(peer)
+			}
 		}
 		if !online {
 			continue

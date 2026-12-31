@@ -274,6 +274,11 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 		&thumbs.Generator{CacheDir: cfg.CacheDir}, archive.Streamer{})
 	app.ConfigPath = path
 	app.OnShutdown = stop
+	if !opts.noMDNS {
+		app.Discover = func(ctx context.Context) []network.Announcement {
+			return network.BrowseRelays(ctx, time.Second)
+		}
+	}
 	defer app.Close()
 	tlsConfig, err := app.LoadIdentity()
 	if err != nil {
@@ -330,11 +335,13 @@ func shareURLs(cfg *config.Config, status network.Status) (urls []string, mdnsUR
 	return urls, mdnsURL
 }
 
-// watchNetwork keeps the advertised addresses current until ctx is canceled.
+// watchNetwork keeps the advertised addresses current until ctx is canceled, and
+// looks for paired devices again after each change.
 func watchNetwork(ctx context.Context, monitor *network.Monitor, app *server.Server, cfg *config.Config, output io.Writer) {
 	monitor.Run(ctx, func(status network.Status) {
 		urls, mdnsURL := shareURLs(cfg, status)
 		app.SetInfo(server.InfoProvider{URLs: urls, MDNSURL: mdnsURL})
+		app.RetryPeers()
 		if len(urls) == 0 {
 			fmt.Fprintln(output, "Network changed. LAN: unavailable")
 			return

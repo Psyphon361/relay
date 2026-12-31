@@ -373,6 +373,7 @@ func (s *Server) handlePairPeer(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Lock()
 		s.peerOnline[peer.ID] = true
 		s.setPeerProblem(peer, nil)
+		delete(s.recovery, peer.ID)
 		s.cfgMu.Unlock()
 	}
 	s.mutationMu.Unlock()
@@ -420,6 +421,7 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Lock()
 		delete(s.peerOnline, id)
 		delete(s.peerProblem, id)
+		delete(s.recovery, id)
 		s.cfgMu.Unlock()
 	}
 	s.mutationMu.Unlock()

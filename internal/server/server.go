@@ -18,6 +18,7 @@ import (
 	"relay/internal/config"
 	"relay/internal/federation"
 	"relay/internal/library"
+	"relay/internal/network"
 	"relay/web"
 )
 
@@ -40,10 +41,12 @@ type Server struct {
 	cfg        config.Config
 	cfgMu      sync.RWMutex
 	mutationMu sync.Mutex
-	// ConfigPath, PeerClient and OnShutdown may be set before serving requests.
-	ConfigPath     string
-	PeerClient     *http.Client
-	OnShutdown     func()
+	// ConfigPath, PeerClient, OnShutdown and Discover may be set before serving requests.
+	ConfigPath string
+	PeerClient *http.Client
+	OnShutdown func()
+	// Discover finds Relays on the network. Peers are not recovered without it.
+	Discover       func(ctx context.Context) []network.Announcement
 	identity       *federation.Identity // set by LoadIdentity before serving
 	pairing        federation.PairingManager
 	peerTokens     map[string]string
@@ -53,6 +56,8 @@ type Server struct {
 	peerOnline     map[string]bool
 	peerProbing    map[string]bool
 	peerProblem    map[string]string
+	peerRecovering map[string]bool
+	recovery       map[string]recoveryBackoff
 	unknownPeerKey [32]byte // keys fake proofs, so callers cannot test for paired IDs
 	background     context.Context
 	stopBackground context.CancelFunc
@@ -104,7 +109,8 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 		rescanAfter: 10 * time.Second, rescanWait: time.Second,
 		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
 		peerTokens: make(map[string]string), peerNames: make(map[string]string), peerCerts: make(map[string]string),
-		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool), peerProblem: make(map[string]string)}
+		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool), peerProblem: make(map[string]string),
+		peerRecovering: make(map[string]bool), recovery: make(map[string]recoveryBackoff)}
 	s.background, s.stopBackground = context.WithCancel(context.Background())
 	rand.Read(s.secret[:])
 	rand.Read(s.unknownPeerKey[:])
