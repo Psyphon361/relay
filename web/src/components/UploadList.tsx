@@ -85,7 +85,8 @@ const Row = memo(function Row({ item, root }: { item: UploadItem; root: string }
           {status === 'uploading' && <RowButton item={item} label="Cancel" onClick={cancel} />}
           {(status === 'failed' || status === 'cancelled') && <RowButton item={item} label="Retry" onClick={retry} />}
           {status === 'already' && <RowButton item={item} label="Upload anyway" onClick={sendAnyway} />}
-          {!moving && <RowButton item={item} label="Remove" onClick={remove} />}
+          {/* The file stays on the host once it is there, so this must not sound like deleting. */}
+          {!moving && <RowButton item={item} label={status === 'saved' || status === 'already' ? 'Hide' : 'Remove'} onClick={remove} />}
         </div>
       </div>
       {moving && (
@@ -128,7 +129,8 @@ function GroupFiles({ items, subdir, root }: { items: UploadItem[]; subdir: stri
         ))}
       </div>
       {clearable && (
-        <div className="flex flex-wrap justify-end gap-2 px-4 pb-3">
+        <div className="flex flex-wrap items-center justify-end gap-2 px-4 pb-3">
+          {count('Saved') > 0 && <p className="w-full text-[11px] leading-normal text-zinc-500 sm:mr-auto sm:w-auto">Hiding a file keeps it on the host.</p>}
           {failed > 0 && <ListButton onClick={() => uploads.retryAll('failed', subdir)}>Retry all failed</ListButton>}
           {cancelled > 0 && <ListButton onClick={() => uploads.retryAll('cancelled', subdir)}>Retry all cancelled</ListButton>}
           <ListButton onClick={() => uploads.clear(subdir)}>Clear list</ListButton>
