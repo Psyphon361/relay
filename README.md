@@ -58,7 +58,7 @@ chmod +x relay-darwin-arm64
 
 Open Settings from the web interface on the host's own browser (`http://localhost:8080`). Settings is not available from other devices.
 
-- **Library**: add and remove shared folders with the folder browser, or enter a path. Choose the upload folder that receives Drop files, or disable uploads.
+- **Library**: add and remove shared folders with the folder browser, or enter a path. Choose the upload folder that receives Drop files, or disable uploads. Set how many files each device uploads at the same time (3 by default, 5 at most).
 - **General**: change the host name, toggle read-only mode, set or clear the access PIN, copy the connection addresses for other devices, and stop the server (**Stop Relay Server**).
 - **Devices**: generate a pairing code, or pair with another Relay host. See [Federate Mac and Windows libraries](#federate-mac-and-windows-libraries).
 
@@ -68,7 +68,15 @@ Relay rescans the shared folders when the library is loaded, so files added or d
 
 Partial downloads (`.part`, `.crdownload`, `.partial`, `.download`, `.tmp` and similar), `.nfo` files, `Thumbs.db` and `desktop.ini` are hidden from the library.
 
-Drop uploads go to the upload folder. Missing subfolders in the upload path are created.
+Drop uploads go to the upload folder. Missing subfolders in the upload path are created. You can add files while others upload, and leave the Drop view meanwhile.
+
+- Files up to 50 MB go first, several at a time. Larger files follow one at a time. Each file is saved as soon as it arrives.
+- Every file shows its own progress and can be cancelled, retried or removed from the list. Removing a file from the list never deletes it from the host.
+- If the connection is lost, uploads continue when it is back. A file that was interrupted starts again from the beginning.
+- After you reload or reopen the page in the same browser, unfinished files up to 50 MB start again by themselves. The browser keeps a temporary copy of them until they are saved. Pick larger files again to continue; files the host already has are skipped.
+- Phones stop uploads when the screen is locked or you switch apps. They start again when you return to the page.
+
+Relay recognizes a file it already has by its name, size, date and subfolder. If your phone changes these when you pick a photo again, the photo is uploaded again.
 
 ## Thumbnails
 
