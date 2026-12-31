@@ -20,6 +20,7 @@ import type {
   TabId,
 } from './types.ts';
 import { DropView } from './components/DropView.tsx';
+import { uploads } from './lib/uploads.ts';
 import { MoviesView } from './components/MoviesView.tsx';
 import { PhotosView } from './components/PhotosView.tsx';
 import { PinScreen } from './components/PinScreen.tsx';
@@ -229,6 +230,21 @@ export default function App() {
       setIsRefreshing(false);
     }
   }, [isRefreshing, loadLibraryData, showToast, clearSession]);
+
+  // Uploads run whichever view is open, and unfinished ones start again here.
+  const nodeId = info?.nodeId;
+  const mayUpload = hasLibrary && info !== null && !info.readOnly && info.uploadEnabled;
+  const uploadParallel = info?.uploadParallel;
+  useEffect(() => {
+    if (mayUpload && nodeId) void uploads.start(nodeId, uploadParallel);
+  }, [mayUpload, nodeId, uploadParallel]);
+  useEffect(() => {
+    uploads.onIdle = (saved) => {
+      showToast('ok', saved === 1 ? '1 file uploaded' : `${saved} files uploaded`);
+      void refreshLibrary().then(() => loadLibraryData(false, true)).catch(() => { /* The next refresh picks them up. */ });
+    };
+    return () => { uploads.onIdle = undefined; };
+  }, [showToast, loadLibraryData]);
 
   const handleFileGone = useCallback(async () => {
     showToast('error', 'This file is no longer available');
@@ -498,10 +514,6 @@ export default function App() {
             {activeTab === 'drop' && !info.readOnly && info.uploadEnabled && (
               <DropView
                 targetFolder={info.roots?.find((root) => root.id === info.uploadRootId)?.name}
-                onUploadComplete={() => {
-                  showToast('ok', 'Upload complete — refreshing library');
-                  void handleRefresh();
-                }}
               />
             )}
           </div>

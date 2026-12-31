@@ -306,6 +306,7 @@ func linkUnsupported(err error) bool {
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	w = s.recordUploadFailure(w, r)
 	if !s.uploadEnabled() {
 		apiError(w, http.StatusForbidden, "read_only")
 		return

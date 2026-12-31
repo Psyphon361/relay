@@ -28,7 +28,7 @@ func startUpload(t *testing.T, server *httptest.Server) net.Conn {
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	fmt.Fprintf(conn, "POST /api/v1/upload HTTP/1.1\r\nHost: relay.local\r\nTransfer-Encoding: chunked\r\nContent-Type: multipart/form-data; boundary=B\r\n\r\n")
+	fmt.Fprintf(conn, "POST /api/v1/upload?attempt=x HTTP/1.1\r\nHost: relay.local\r\nTransfer-Encoding: chunked\r\nContent-Type: multipart/form-data; boundary=B\r\n\r\n")
 	sendChunk(t, conn, "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.mp4\"\r\n\r\n")
 	return conn
 }
@@ -327,5 +327,32 @@ func TestUploadParallelSetting(t *testing.T) {
 	// Other settings leave it alone.
 	if w := loopbackRequest(s, "POST", "/api/v1/admin/settings", strings.NewReader(`{"nodeName":"Renamed"}`)); w.Code != 200 || info() != 5 {
 		t.Fatalf("after another change: %d", info())
+	}
+}
+
+func TestRefusedUploadIsExplained(t *testing.T) {
+	s, _ := newTestServer(t, "", false)
+	refusal := func(attempt string) string {
+		return decodeResponse[struct{ Error string }](t, request(s, "GET", "/api/v1/upload/result?attempt="+attempt, nil, nil), 200).Error
+	}
+	upload := func(attempt, name string) int {
+		body, contentType := multipartUpload(t, name, "photo", "")
+		r := httptest.NewRequest("POST", "http://relay.local/api/v1/upload?attempt="+attempt, body)
+		r.Header.Set("Content-Type", contentType)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := upload("one", ".hidden.jpg"); code != 400 || refusal("one") != "invalid_filename" {
+		t.Fatalf("refused upload: %d %q", code, refusal("one"))
+	}
+	if code := upload("two", "photo.jpg"); code != 201 || refusal("two") != "" || refusal("unknown") != "" {
+		t.Fatalf("saved upload: %d %q", code, refusal("two"))
+	}
+	for i := range maxUploadFailures {
+		s.uploadFailures.add(fmt.Sprint(i), "disk_full")
+	}
+	if refusal("one") != "" || refusal("0") != "disk_full" || len(s.uploadFailures.codes) != maxUploadFailures {
+		t.Fatalf("%d refusals kept", len(s.uploadFailures.codes))
 	}
 }

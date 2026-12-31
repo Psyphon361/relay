@@ -67,6 +67,7 @@ type Server struct {
 	uploads        chan struct{}
 	uploadIdle     time.Duration // set before serving
 	uploadLog      uploadLog
+	uploadFailures uploadFailures
 	refreshMu      sync.Mutex
 	refreshCurrent *refreshRun
 	refreshPending bool
@@ -174,6 +175,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		method, handler, public = http.MethodGet, s.handlePeerLibrary, true
 	case "/api/v1/upload":
 		method, handler = http.MethodPost, s.handleUpload
+	case "/api/v1/upload/result":
+		method, handler = http.MethodGet, s.handleUploadResult
 	case "/api/v1/upload/check":
 		method, handler = http.MethodPost, s.handleUploadCheck
 	default:

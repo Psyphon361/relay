@@ -1,101 +1,35 @@
-import { useRef, useState, type DragEvent } from 'react';
-import {
-  AlertCircle,
-  CheckCircle2,
-  FileUp,
-  FolderOpen,
-  UploadCloud,
-  X,
-} from 'lucide-react';
-import { ApiError, uploadFiles, type UploadHandle } from '../lib/api.ts';
+import { useRef, useState, useSyncExternalStore, type DragEvent } from 'react';
+import { FileUp, FolderOpen, UploadCloud, WifiOff, X } from 'lucide-react';
+import { uploads } from '../lib/uploads.ts';
+import { unfinished } from '../lib/uploadQueue.ts';
 import { formatBytes, formatSpeed } from '../lib/utils.ts';
-import type { UploadResultFile } from '../types.ts';
+import { UploadList } from './UploadList.tsx';
 
 interface DropViewProps {
-  onUploadComplete: () => void;
   /** Host folder name, when it is known. */
   targetFolder?: string;
 }
 
-interface ActiveUpload {
-  fileNames: string[];
-  fileCount: number;
-  loaded: number;
-  total: number;
-  percent: number;
-  bytesPerSec: number;
-}
-
-export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
+export function DropView({ targetFolder }: DropViewProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const uploadHandleRef = useRef<UploadHandle | null>(null);
-
   const [dragging, setDragging] = useState(false);
   const [subdir, setSubdir] = useState('');
-  const [activeUpload, setActiveUpload] = useState<ActiveUpload | null>(null);
-  const [history, setHistory] = useState<UploadResultFile[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const { items, bytesPerSec, offline } = useSyncExternalStore(uploads.subscribe, uploads.getSnapshot);
 
-  const startUpload = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList);
-    if (files.length === 0 || activeUpload) return;
+  const uploading = items.some((item) => unfinished(item.status));
+  const counted = items.filter((item) => item.status !== 'cancelled');
+  const done = counted.filter((item) => item.status === 'saved' || item.status === 'already');
+  // Files that stopped are not part of what is still being sent.
+  const sending = items.filter((item) => unfinished(item.status) || item.status === 'saved');
+  const total = sending.reduce((sum, item) => sum + item.size, 0);
+  const loaded = sending.reduce((sum, item) => sum + item.loaded, 0);
+  const percent = total ? (loaded / total) * 100 : 0;
 
-    const totalSize = files.reduce((sum, f) => sum + f.size, 0);
-    setError(null);
-    setActiveUpload({
-      fileNames: files.map((f) => f.name),
-      fileCount: files.length,
-      loaded: 0,
-      total: totalSize,
-      percent: 0,
-      bytesPerSec: 0,
-    });
-
-    const handle = uploadFiles(files, subdir, (info) => {
-      setActiveUpload((prev) =>
-        prev
-          ? {
-              ...prev,
-              loaded: info.loaded,
-              total: info.total || totalSize,
-              percent: info.percent,
-              bytesPerSec: info.bytesPerSec,
-            }
-          : null,
-      );
-    });
-    uploadHandleRef.current = handle;
-
-    try {
-      const res = await handle.promise;
-      setHistory((prev) => [...res.uploaded, ...prev]);
-      setActiveUpload(null);
-      uploadHandleRef.current = null;
-      onUploadComplete();
-    } catch (err) {
-      uploadHandleRef.current = null;
-      setActiveUpload(null);
-      if (err instanceof ApiError && err.code === 'aborted') {
-        setError('Upload cancelled.');
-      } else if (err instanceof ApiError && err.code === 'read_only') {
-        setError('Uploads are disabled because Relay is running in read-only mode.');
-      } else if (err instanceof ApiError && err.code === 'invalid_path') {
-        setError('That subfolder name cannot be used. Check it for hidden names or special characters, or leave the field empty.');
-      } else if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError('Upload failed.');
-      }
-    }
-  };
-
-  const handleCancel = () => {
-    uploadHandleRef.current?.abort();
-  };
+  const addFiles = (files: FileList) => uploads.add(Array.from(files), subdir.trim());
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
-    if (!activeUpload) setDragging(true);
+    setDragging(true);
   };
 
   const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
@@ -107,7 +41,7 @@ export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
     e.preventDefault();
     setDragging(false);
     if (e.dataTransfer.files?.length) {
-      void startUpload(e.dataTransfer.files);
+      addFiles(e.dataTransfer.files);
     }
   };
 
@@ -135,10 +69,10 @@ export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
         <input
           type="text"
           value={subdir}
-          disabled={Boolean(activeUpload)}
           onChange={(e) => setSubdir(e.target.value)}
           placeholder="Subfolder, created if missing (optional)"
-          className="w-full bg-transparent text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50"
+          aria-label="Subfolder for the files you add next"
+          className="w-full bg-transparent text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
         />
       </div>
 
@@ -147,23 +81,19 @@ export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        onClick={() => {
-          if (!activeUpload) inputRef.current?.click();
-        }}
+        onClick={() => inputRef.current?.click()}
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
-          if ((e.key === 'Enter' || e.key === ' ') && !activeUpload) {
+          if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             inputRef.current?.click();
           }
         }}
         className={`relative flex flex-col items-center justify-center rounded-3xl border border-dashed px-6 py-12 text-center transition-all duration-200 select-none focus-visible:outline-2 focus-visible:outline-sky-400 sm:py-16 ${
-          activeUpload
-            ? 'cursor-default border-white/[0.1] bg-[#111114]/70'
-            : dragging
-              ? 'cursor-copy border-sky-400/70 bg-sky-500/[0.07] shadow-[0_0_40px_-10px_rgba(56,189,248,0.35)]'
-              : 'cursor-pointer border-white/[0.14] bg-[#111114]/70 hover:border-white/[0.25] hover:bg-[#151519]'
+          dragging
+            ? 'cursor-copy border-sky-400/70 bg-sky-500/[0.07] shadow-[0_0_40px_-10px_rgba(56,189,248,0.35)]'
+            : 'cursor-pointer border-white/[0.14] bg-[#111114]/70 hover:border-white/[0.25] hover:bg-[#151519]'
         }`}
       >
         <input
@@ -173,7 +103,7 @@ export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
           className="hidden"
           onChange={(e) => {
             if (e.target.files?.length) {
-              void startUpload(e.target.files);
+              addFiles(e.target.files);
               e.target.value = '';
             }
           }}
@@ -199,108 +129,57 @@ export function DropView({ onUploadComplete, targetFolder }: DropViewProps) {
             </>
           )}
         </p>
-        <p className="mt-1.5 text-xs text-zinc-500">You can select several files at once</p>
+        <p className="mt-1.5 text-xs text-zinc-500">{uploading ? 'You can add more while these upload' : 'You can select several files at once'}</p>
       </div>
 
-      {/* Active Upload Progress */}
-      {activeUpload && (
+      {/* Overall progress */}
+      {uploading && (
         <div className="animate-scale-in rounded-2xl border border-sky-400/25 bg-[#11131a] p-5 shadow-lg">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <FileUp className="h-4 w-4 shrink-0 text-sky-400" />
-                <p className="truncate text-sm font-medium text-zinc-100">
-                  Uploading {activeUpload.fileCount}{' '}
-                  {activeUpload.fileCount === 1 ? 'file' : 'files'}
-                </p>
-              </div>
-              <p className="mt-1 truncate text-xs text-zinc-500">
-                {activeUpload.fileNames.join(', ')}
-              </p>
-            </div>
-
+          <div className="flex items-center justify-between gap-3">
+            <p className="flex min-w-0 items-center gap-2 text-sm font-medium text-zinc-100">
+              <FileUp className="h-4 w-4 shrink-0 text-sky-400" />
+              <span>{done.length} of {counted.length} {counted.length === 1 ? 'file' : 'files'}</span>
+            </p>
             <button
               type="button"
-              onClick={handleCancel}
-              className="flex shrink-0 items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.05] px-3 py-1 text-xs font-medium text-zinc-300 transition-colors hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200"
+              onClick={() => uploads.cancelAll()}
+              className="flex shrink-0 items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200"
             >
               <X className="h-3.5 w-3.5" />
-              <span>Cancel</span>
+              <span>Cancel all</span>
             </button>
           </div>
-
-          {/* Progress bar */}
-          <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+          <div
+            role="progressbar"
+            aria-label="All files"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.floor(percent)}
+            className="mt-4 h-2 w-full overflow-hidden rounded-full bg-white/[0.08]"
+          >
             <div
               className="h-full rounded-full bg-gradient-to-r from-sky-500 to-cyan-300 transition-[width] duration-150"
-              style={{ width: `${activeUpload.percent}%` }}
+              style={{ width: `${percent}%` }}
             />
           </div>
-
           <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] text-zinc-400">
             <span>
-              {formatBytes(activeUpload.loaded)} / {formatBytes(activeUpload.total)}
+              {formatBytes(loaded)} / {formatBytes(total)}
             </span>
             <div className="flex items-center gap-3">
-              <span className="text-sky-300">{formatSpeed(activeUpload.bytesPerSec)}</span>
-              <span>{Math.round(activeUpload.percent)}%</span>
+              <span className="text-sky-300">{formatSpeed(bytesPerSec)}</span>
+              <span>{Math.floor(percent)}%</span>
             </div>
           </div>
+          {offline && (
+            <p role="alert" className="mt-3 flex items-center gap-2 text-xs text-amber-200">
+              <WifiOff className="h-4 w-4 shrink-0" /> The host cannot be reached. Uploads continue when it is back.
+            </p>
+          )}
         </div>
       )}
 
-      {/* Error Banner */}
-      {error && (
-        <div
-          role="alert"
-          className="flex items-center gap-2.5 rounded-2xl border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
-        >
-          <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {/* Completed Uploads */}
-      {history.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-medium tracking-wider text-zinc-500 uppercase">
-              Uploaded this session
-            </h3>
-            <button
-              type="button"
-              onClick={() => setHistory([])}
-              className="text-[11px] text-zinc-500 hover:text-zinc-300"
-            >
-              Clear
-            </button>
-          </div>
-
-          <div className="divide-y divide-white/[0.05] overflow-hidden rounded-2xl border border-white/[0.07] bg-[#111114]/80">
-            {history.map((item, i) => (
-              <div
-                key={`${item.relPath}-${i}`}
-                className="flex items-center justify-between gap-3 px-4 py-3"
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                  <div className="min-w-0">
-                    <p className="truncate text-[13px] font-medium text-zinc-100">
-                      {item.name}
-                    </p>
-                    <p className="truncate font-mono text-[11px] text-zinc-500">
-                      {item.relPath}
-                    </p>
-                  </div>
-                </div>
-                <span className="shrink-0 font-mono text-[11px] text-zinc-400">
-                  {formatBytes(item.size)}
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+      {items.length > 0 && <UploadList items={items} />}
     </div>
   );
 }
