@@ -182,9 +182,22 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-// SettingsHandler also serves Settings. Its listener must accept connections
-// from this computer only.
-func (s *Server) SettingsHandler() http.Handler { return s }
+// SettingsHandler serves Settings and nothing else from the API. Its listener
+// must accept connections from this computer only.
+func (s *Server) SettingsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Another website must not show Settings inside itself and steer clicks to it.
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		switch path := r.URL.Path; {
+		case !strings.HasPrefix(path, "/api/"), strings.HasPrefix(path, "/api/v1/admin/"),
+			path == "/api/v1/info", path == "/api/v1/auth", path == "/api/v1/auth/logout":
+			s.ServeHTTP(w, r)
+		default:
+			apiError(w, http.StatusNotFound, "not_found")
+		}
+	})
+}
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")

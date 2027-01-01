@@ -871,6 +871,26 @@ func TestSettingsRefusedOnSharedPort(t *testing.T) {
 	}
 }
 
+func TestSettingsPortServesOnlySettings(t *testing.T) {
+	s, _ := newConfiguredTestServer(t, "node", "")
+	for path, want := range map[string]int{
+		"/": 200, "/api/v1/info": 200, "/api/v1/admin/config": 200,
+		"/api": 404, "/api/v1/library": 404, "/api/v1/browse": 404, "/api/v1/zip": 404, "/api/v1/stream/x": 404,
+		"/api/v1/thumb/x": 404, "/api/v1/subtitles/x": 404, "/api/v1/peer/library": 404, "/api/v1/upload": 404,
+	} {
+		r := httptest.NewRequest("GET", "http://localhost:18080"+path, nil)
+		r.RemoteAddr = "127.0.0.1:12345"
+		w := httptest.NewRecorder()
+		s.SettingsHandler().ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("%s: %d, want %d", path, w.Code, want)
+		}
+		if w.Header().Get("X-Frame-Options") != "DENY" || w.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
+			t.Errorf("%s can be framed: %v", path, w.Header())
+		}
+	}
+}
+
 func TestAdminShutdown(t *testing.T) {
 	s, _ := newTestServer(t, "1234", false)
 	called := make(chan struct{}, 1)

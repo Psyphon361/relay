@@ -39,8 +39,10 @@ interface ToastState {
 
 type SettingsTab = 'folders' | 'general' | 'devices';
 
-// Settings lives on its own port. The hash carries the section across.
+// Settings lives on its own port, which serves no library. The hash carries the
+// section across.
 const settingsHash = /^#settings-(folders|general|devices)$/;
+const isSettingsPage = (info: InfoResponse | null) => info?.isLocalHost === true && !info.settingsPort;
 
 export default function App() {
   const [info, setInfo] = useState<InfoResponse | null>(null);
@@ -60,9 +62,6 @@ export default function App() {
   const [pendingPhotoId, setPendingPhotoId] = useState<string | null>(null);
   const [showShare, setShowShare] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(
-    () => (settingsHash.exec(window.location.hash)?.[1] as SettingsTab | undefined) ?? null,
-  );
 
   const [progressMap, setProgressMap] = useState<Record<string, PlaybackProgress>>(() =>
     getAllProgress(),
@@ -91,7 +90,6 @@ export default function App() {
     setPendingPhotoId(null);
     setShowSearch(false);
     setShowShare(false);
-    setSettingsTab(null);
     // A 401 means a PIN is now required, even if the last info response said otherwise.
     setInfo((prev) => (prev ? { ...prev, authRequired: true, authenticated: false } : prev));
   }, []);
@@ -158,6 +156,7 @@ export default function App() {
     const infoData = await fetchInfo();
     setInfo(infoData);
     document.title = infoData.nodeName ? `Relay · ${infoData.nodeName}` : 'Relay';
+    if (isSettingsPage(infoData)) return;
     if (!infoData.authRequired || infoData.authenticated) {
       // Not awaited: an offline peer makes this slow, and it handles its own errors.
       void loadLibraryData();
@@ -167,15 +166,14 @@ export default function App() {
   }, [clearSession, loadLibraryData]);
 
   // The host's addresses change with its network, so look again before showing them.
-  const addressesShown = showShare || settingsTab !== null;
   useEffect(() => {
-    if (!addressesShown) return;
+    if (!showShare) return;
     let current = true;
     fetchInfo()
       .then((infoData) => { if (current) setInfo(infoData); })
       .catch(() => { /* Keep showing the last known addresses. */ });
     return () => { current = false; };
-  }, [addressesShown]);
+  }, [showShare]);
 
   const bootstrap = useCallback(async () => {
     setLoading(true);
@@ -205,7 +203,7 @@ export default function App() {
   // Global keyboard shortcuts: ⌘K / Ctrl+K and /
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!library || settingsTab || playingItem || showShare) return;
+      if (!library || playingItem || showShare) return;
       if (!showSearch && document.querySelector('[aria-modal="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -228,7 +226,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [library, showSearch, playingItem, showShare, settingsTab]);
+  }, [library, showSearch, playingItem, showShare]);
 
   const handleRefresh = useCallback(async () => {
     if (isRefreshing) return;
@@ -279,8 +277,8 @@ export default function App() {
 
   const handleUnlocked = useCallback(async () => {
     setInfo((prev) => (prev ? { ...prev, authenticated: true } : prev));
-    await loadLibraryData();
-  }, [loadLibraryData]);
+    if (!isSettingsPage(info)) await loadLibraryData();
+  }, [info, loadLibraryData]);
 
   const handleLogout = useCallback(async () => {
     await logout();
@@ -312,12 +310,14 @@ export default function App() {
   const showNodeName = !deviceFilter && nodes.filter((node) => node.online).length > 1;
   const openSettings = (tab: SettingsTab) => {
     if (info?.settingsPort) window.location.assign(`http://${window.location.hostname}:${info.settingsPort}/#settings-${tab}`);
-    else setSettingsTab(tab);
   };
   // Go back to the library's own address, where watch progress is stored.
   const closeSettings = (serverStopped: boolean) => {
     if (info && !serverStopped) window.location.assign(`http://${window.location.hostname}:${info.port}/`);
-    else setSettingsTab(null);
+    else {
+      setInfo(null);
+      setLoadError('Relay was stopped. Start it again to continue.');
+    }
   };
   const addFolders = info?.isLocalHost === true ? () => openSettings('folders') : undefined;
   const filteredLibrary = useMemo(() => {
@@ -396,6 +396,19 @@ export default function App() {
 
   if (info.authRequired && !info.authenticated) {
     return <PinScreen nodeName={info.nodeName} onUnlocked={() => void handleUnlocked()} />;
+  }
+
+  if (isSettingsPage(info)) {
+    return (
+      <div className="relay-canvas min-h-screen">
+        <SettingsModal
+          info={info}
+          initialTab={settingsHash.exec(window.location.hash)?.[1] as SettingsTab | undefined}
+          onClose={closeSettings}
+          onChanged={reloadInfo}
+        />
+      </div>
+    );
   }
 
   const counts = {
@@ -578,15 +591,6 @@ export default function App() {
           onOpenShow={handleOpenShowFromSearch}
           onOpenPhoto={handleOpenPhotoFromSearch}
           onDownload={handleDownload}
-        />
-      )}
-
-      {settingsTab && info.isLocalHost === true && !info.settingsPort && (
-        <SettingsModal
-          info={info}
-          initialTab={settingsTab}
-          onClose={closeSettings}
-          onChanged={reloadInfo}
         />
       )}
 
