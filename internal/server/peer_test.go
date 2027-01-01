@@ -58,7 +58,7 @@ func TestAdminListsBothPeerDirections(t *testing.T) {
 		}
 		tokens = append(tokens, token)
 	}
-	for _, id := range []string{".", "..", "pair", "pair-code", "address"} {
+	for _, id := range []string{".", "..", "pair", "pair-code"} {
 		if status, _ := grantPeer(t, s, id, "Bad"); status != 400 {
 			t.Fatalf("unremovable peer ID %q: %d", id, status)
 		}
@@ -153,6 +153,22 @@ func TestDeleteGrantOnlyPeer(t *testing.T) {
 	data, err := os.ReadFile(s.namesPath())
 	if err != nil || strings.Contains(string(data), "Windows PC") {
 		t.Fatalf("name survived removal: %s %v", data, err)
+	}
+}
+
+func TestDeletePeerCalledAddress(t *testing.T) {
+	s, _ := newConfiguredTestServer(t, "node", "1234")
+	addConfigPeer(t, s, config.PeerConfig{ID: "address", Name: "Outbound", BaseURL: "http://192.168.1.50:8080", Token: oldToken})
+	status, token := grantPeer(t, s, "address", "Inbound")
+	if status != 200 {
+		t.Fatalf("grant: %d", status)
+	}
+	w := loopbackRequest(s, "DELETE", "/api/v1/admin/peers/address", nil)
+	if result := decodeResponse[struct{ Paired []publicPeer }](t, w, 200); len(result.Paired) != 0 {
+		t.Fatalf("still paired: %+v", result.Paired)
+	}
+	if code := tlsRequest(s, "GET", "/api/v1/peer/library", token, "cert address", nil).Code; code != 401 {
+		t.Fatalf("access after removal: %d", code)
 	}
 }
 

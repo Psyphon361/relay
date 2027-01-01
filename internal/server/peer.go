@@ -216,7 +216,7 @@ func (s *Server) revokePeerToken(id string) error {
 // Reject IDs that DELETE /api/v1/admin/peers/{id} could not address.
 func removablePeerID(id string) bool {
 	switch id {
-	case ".", "..", "pair", "pair-code", "address":
+	case ".", "..", "pair", "pair-code":
 		return false
 	}
 	return strings.TrimSpace(id) != ""

@@ -105,6 +105,10 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		method, handler = http.MethodPost, s.handlePairPeer
 	case "/api/v1/admin/peers/address":
 		method, handler = http.MethodPost, s.handlePeerAddress
+		// Nothing stops a device from using "address" as its ID.
+		if r.Method == http.MethodDelete {
+			method, handler = http.MethodDelete, s.handleDeletePeer
+		}
 	default:
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/roots/"):
