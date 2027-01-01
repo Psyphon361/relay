@@ -28,18 +28,20 @@ func isStageName(name string) bool {
 }
 
 // CleanUploads removes partial uploads left behind by a crash, now and then once
-// a day, until ctx is canceled.
-func (s *Server) CleanUploads(ctx context.Context) {
-	ticker := time.NewTicker(stageCleanupInterval)
-	defer ticker.Stop()
-	for {
-		s.removeStaleStages(ctx, time.Now().Add(-staleStageAge))
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+// a day. It works in the background until the server is closed.
+func (s *Server) CleanUploads() {
+	s.goBackground(func(ctx context.Context) {
+		ticker := time.NewTicker(stageCleanupInterval)
+		defer ticker.Stop()
+		for {
+			s.removeStaleStages(ctx, time.Now().Add(-staleStageAge))
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
-	}
+	})
 }
 
 // removeStaleStages looks only where uploads can go: the upload root and its

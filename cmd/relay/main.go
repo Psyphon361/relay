@@ -306,7 +306,7 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	}
 	defer settingsListener.Close()
 	app.SettingsPort = settingsListener.Addr().(*net.TCPAddr).Port
-	go app.CleanUploads(ctx)
+	app.CleanUploads()
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	settingsServer := &http.Server{Handler: app.SettingsHandler(), ReadHeaderTimeout: 10 * time.Second}
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))

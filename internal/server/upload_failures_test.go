@@ -173,6 +173,32 @@ func TestStaleStagesAreRemoved(t *testing.T) {
 	}
 }
 
+func TestCleanupEndsWithServer(t *testing.T) {
+	s, dir := newTestServer(t, "", false)
+	stale := newStageName()
+	writeFile(t, dir, stale, "partial")
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, stale), old, old); err != nil {
+		t.Fatal(err)
+	}
+	s.CleanUploads()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Lstat(filepath.Join(dir, stale)); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("stale file kept")
+		}
+	}
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cleanup did not end with the server")
+	}
+}
+
 // sendFile uploads one file the way the web page does.
 func sendFile(t *testing.T, s *Server, subdir, name, data string, modified int64) string {
 	t.Helper()
