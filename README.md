@@ -128,7 +128,7 @@ Earlier versions sent the pairing token unencrypted. Paired hosts now recognize 
 
 You also need to pair again after:
 
-- Going back to an older version on a viewing host.
+- Going back to an older version on either host.
 - Deleting Relay's configuration folder, which also holds the host's certificate (`relay.identity.pem`). Keep that file private, and include it when you back up or move the configuration.
 
 ## Options
