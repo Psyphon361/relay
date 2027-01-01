@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -45,5 +46,35 @@ func TestIdentityPersistsAndIsNeverReplaced(t *testing.T) {
 		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, damaged) {
 			t.Errorf("%s identity was replaced: %v", name, err)
 		}
+	}
+}
+
+func TestIdentityCreatedOnceByConcurrentStarts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relay.identity.pem")
+	hashes := make([]string, 8)
+	var wait sync.WaitGroup
+	for i := range hashes {
+		wait.Go(func() {
+			// Every start has already seen that there is no identity yet.
+			identity, err := createIdentity(path)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			hashes[i] = identity.Hash
+		})
+	}
+	wait.Wait()
+	saved, err := LoadOrCreateIdentity(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hash := range hashes {
+		if hash != saved.Hash {
+			t.Fatalf("a start uses %q, but %q was saved", hash, saved.Hash)
+		}
+	}
+	if left, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".relay-*")); err != nil || len(left) != 0 {
+		t.Fatalf("temporary files left: %v %v", left, err)
 	}
 }

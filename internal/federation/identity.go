@@ -70,7 +70,7 @@ func createIdentity(path string) (*Identity, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	// CreateTemp makes the file 0600. Renaming a complete file means a crash
+	// CreateTemp makes the file 0600. Publishing a complete file means a crash
 	// cannot leave a damaged identity behind.
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".relay-identity-*.pem")
 	if err != nil {
@@ -87,7 +87,17 @@ func createIdentity(path string) (*Identity, error) {
 	if err := tmp.Close(); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	// Unlike renaming, linking fails if another Relay starting at the same time
+	// was faster. Its identity is the one to use.
+	err = os.Link(tmp.Name(), path)
+	if errors.Is(err, fs.ErrExist) {
+		return LoadOrCreateIdentity(path)
+	}
+	if err != nil {
+		// ponytail: file systems without hard links, such as exFAT, lack that guard.
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return identity, nil
