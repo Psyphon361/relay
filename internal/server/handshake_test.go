@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -40,11 +41,9 @@ func newExistingPairing(t *testing.T) (viewer, sharer *Server, lan *fakeLAN) {
 	if err := sharer.loadPeerTokens(); err != nil {
 		t.Fatal(err)
 	}
-	tokens := map[string]string{"viewer": oldToken}
-	if err := sharer.savePeerTokens(tokens); err != nil {
+	if err := sharer.savePeerGrants(map[string]string{"viewer": oldToken}, map[string]string{}); err != nil {
 		t.Fatal(err)
 	}
-	sharer.peerTokens = tokens
 	return viewer, sharer, lan
 }
 
@@ -98,14 +97,55 @@ func TestExistingPairingLearnsCertificates(t *testing.T) {
 		}
 	}
 
-	// A damaged certificate file must not turn the check off.
-	if err := os.WriteFile(sharer.certsPath(), []byte("damaged"), 0600); err != nil {
+	// Losing or damaging files must never turn the check off.
+	intact, err := os.ReadFile(sharer.tokenPath())
+	if err != nil {
 		t.Fatal(err)
 	}
-	restarted = New(&cfg, sharer.roots, sharer.indexer, sharer.info, testThumb{}, testZip{})
-	restarted.ConfigPath = sharer.ConfigPath
-	if code := plainPeerLibrary(restarted, oldToken); code != 401 {
-		t.Fatalf("token with a damaged certificate file: %d", code)
+	entry := oldToken + " " + viewer.identity.Hash
+	if !bytes.Contains(intact, []byte(entry)) {
+		t.Fatal("token is stored without its certificate")
+	}
+	for name, test := range map[string]struct {
+		content string
+		paired  bool
+	}{
+		"only the grants restored":   {string(intact), true},
+		"grants missing":             {"", false},
+		"grants empty":               {"{}", false},
+		"another device's grant":     {`{"other":"` + strings.Repeat("cd", 32) + `"}`, false},
+		"grants cut off":             {string(intact[:len(intact)/2]), false},
+		"certificate removed":        {`{"viewer":"` + oldToken + ` "}`, false},
+		"certificate partly removed": {`{"viewer":"` + entry[:len(entry)-1] + `"}`, false},
+	} {
+		entries, err := os.ReadDir(filepath.Dir(sharer.ConfigPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range entries {
+			if strings.HasPrefix(file.Name(), "relay.peers.") {
+				if err := os.Remove(filepath.Join(filepath.Dir(sharer.ConfigPath), file.Name())); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if test.content != "" {
+			if err := os.WriteFile(sharer.tokenPath(), []byte(test.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		restarted = New(&cfg, sharer.roots, sharer.indexer, sharer.info, testThumb{}, testZip{})
+		restarted.ConfigPath = sharer.ConfigPath
+		if code := plainPeerLibrary(restarted, oldToken); code != 401 {
+			t.Errorf("%s: token over HTTP: %d", name, code)
+		}
+		want := 401
+		if test.paired {
+			want = 200
+		}
+		if w := tlsRequest(restarted, "GET", "/api/v1/peer/library", oldToken, viewerCert, nil); w.Code != want {
+			t.Errorf("%s: token with its certificate: %d, want %d", name, w.Code, want)
+		}
 	}
 }
 

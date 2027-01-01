@@ -64,7 +64,7 @@ func TestAdminListsBothPeerDirections(t *testing.T) {
 		}
 	}
 
-	// The token file keeps its original format for older binaries.
+	// Older binaries can still read the token file.
 	data, err := os.ReadFile(s.tokenPath())
 	if err != nil {
 		t.Fatal(err)

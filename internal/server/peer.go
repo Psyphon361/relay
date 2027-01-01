@@ -55,15 +55,6 @@ func (s *Server) namesPath() string {
 	return path
 }
 
-// certsPath is a sidecar for the same reason. An older binary ignores it.
-func (s *Server) certsPath() string {
-	path := filepath.Join(filepath.Dir(s.ConfigPath), "relay.peers.certs.json")
-	if strings.EqualFold(filepath.Base(s.ConfigPath), "relay.peers.certs.json") {
-		return filepath.Join(filepath.Dir(s.ConfigPath), "relay.peers.certificates.json")
-	}
-	return path
-}
-
 func (s *Server) identityPath() string {
 	path := filepath.Join(filepath.Dir(s.ConfigPath), "relay.identity.pem")
 	if strings.EqualFold(filepath.Base(s.ConfigPath), "relay.identity.pem") {
@@ -103,14 +94,21 @@ func (s *Server) loadPeerTokens() error {
 	if err := s.validateStorage(&cfg); err != nil {
 		return err
 	}
-	tokens, err := readPeerFile(path)
+	grants, err := readPeerFile(path)
 	if err != nil {
 		return err
 	}
-	// Ignoring a damaged file would let a copied token work without its certificate.
-	certs, err := readPeerFile(s.certsPath())
-	if err != nil {
-		return err
+	tokens, certs := make(map[string]string), make(map[string]string)
+	for id, grant := range grants {
+		token, cert, bound := strings.Cut(grant, " ")
+		// Ignoring a damaged entry would let a copied token work without its certificate.
+		if bound && len(cert) != 2*sha256.Size {
+			return errors.New("peer grants are damaged")
+		}
+		tokens[id] = token
+		if bound {
+			certs[id] = cert
+		}
 	}
 	// Names are only labels, so a missing or damaged file never blocks access control.
 	names, err := readPeerFile(s.namesPath())
@@ -140,22 +138,20 @@ func readPeerFile(path string) (map[string]string, error) {
 	return entries, nil
 }
 
-func (s *Server) savePeerTokens(tokens map[string]string) error {
-	return s.savePeerFile(s.tokenPath(), tokens)
-}
-
-// savePeerCert runs under mutationMu. An empty hash removes the entry.
-func (s *Server) savePeerCert(id, hash string) error {
-	next := maps.Clone(s.peerCerts)
-	if hash == "" {
-		delete(next, id)
-	} else {
-		next[id] = hash
+// savePeerGrants runs under mutationMu. A token and the certificate it requires
+// share one entry, so that losing a file can never turn the check off. Older
+// versions can read the file, but reject devices whose certificate is recorded.
+func (s *Server) savePeerGrants(tokens, certs map[string]string) error {
+	grants := maps.Clone(tokens)
+	for id := range grants {
+		if cert := certs[id]; cert != "" {
+			grants[id] += " " + cert
+		}
 	}
-	if err := s.savePeerFile(s.certsPath(), next); err != nil {
+	if err := s.savePeerFile(s.tokenPath(), grants); err != nil {
 		return err
 	}
-	s.peerCerts = next
+	s.peerTokens, s.peerCerts = tokens, certs
 	return nil
 }
 
@@ -207,16 +203,13 @@ func (s *Server) savePeerFile(path string, entries map[string]string) error {
 
 // revokePeerToken runs under mutationMu after loading the token store.
 func (s *Server) revokePeerToken(id string) error {
-	next := maps.Clone(s.peerTokens)
-	delete(next, id)
-	if err := s.savePeerTokens(next); err != nil {
+	tokens, certs := maps.Clone(s.peerTokens), maps.Clone(s.peerCerts)
+	delete(tokens, id)
+	delete(certs, id)
+	if err := s.savePeerGrants(tokens, certs); err != nil {
 		return err
 	}
-	s.peerTokens = next
 	s.savePeerName(id, "")
-	// Without its token a leftover certificate grants nothing, and pairing
-	// again replaces it.
-	_ = s.savePeerCert(id, "")
 	return nil
 }
 
@@ -317,22 +310,12 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := hex.EncodeToString(raw[:])
-	next := make(map[string]string, len(s.peerTokens)+1)
-	for id, grant := range s.peerTokens {
-		next[id] = grant
-	}
-	next[body.PeerID] = token
-	// The certificate goes first: if the token cannot be saved, the old token
-	// stops working instead of the new one working without a certificate.
-	if err := s.savePeerCert(body.PeerID, viewerCert); err != nil {
+	tokens, certs := maps.Clone(s.peerTokens), maps.Clone(s.peerCerts)
+	tokens[body.PeerID], certs[body.PeerID] = token, viewerCert
+	if err := s.savePeerGrants(tokens, certs); err != nil {
 		apiError(w, http.StatusInternalServerError, "save_failed")
 		return
 	}
-	if err := s.savePeerTokens(next); err != nil {
-		apiError(w, http.StatusInternalServerError, "save_failed")
-		return
-	}
-	s.peerTokens = next
 	name := []rune(strings.TrimSpace(body.PeerName))
 	s.savePeerName(body.PeerID, string(name[:min(len(name), 100)]))
 	writeJSON(w, http.StatusOK, map[string]string{"nodeId": cfg.NodeID, "nodeName": cfg.NodeName, "token": token})
@@ -369,7 +352,9 @@ func (s *Server) authenticatePeer(r *http.Request) (peerGrant, bool) {
 	}
 	recorded := s.peerCerts[grant.id]
 	if recorded == "" && r.TLS != nil {
-		if grant.cert == "" || s.savePeerCert(grant.id, grant.cert) != nil {
+		certs := maps.Clone(s.peerCerts)
+		certs[grant.id] = grant.cert
+		if grant.cert == "" || s.savePeerGrants(s.peerTokens, certs) != nil {
 			return peerGrant{}, false
 		}
 		recorded = grant.cert
