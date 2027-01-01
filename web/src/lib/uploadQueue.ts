@@ -10,6 +10,8 @@ const RECONNECT_MS = 5000;
 /** A little longer than the host waits, so that its answer wins. */
 const STALL_MS = 75_000;
 const PROGRESS_MS = 150;
+/** How long the browser's storage may take before uploads go on without it. */
+const STORE_MS = 5000;
 
 export type UploadStatus =
   | 'waiting'
@@ -135,6 +137,7 @@ export class UploadQueue {
   private snapshot: UploadSnapshot = { items: [], bytesPerSec: 0, offline: false };
   private transport: UploadTransport;
   private store: UploadStore | null;
+  private storeMs: number;
   private node = '';
   private parallel = DEFAULT_PARALLEL;
   private ready = false;
@@ -150,9 +153,22 @@ export class UploadQueue {
   /** Called when everything has been dealt with, with the number of saved files. */
   onIdle: ((saved: number) => void) | undefined;
 
-  constructor(transport: UploadTransport, store: UploadStore | null) {
+  constructor(transport: UploadTransport, store: UploadStore | null, storeMs = STORE_MS) {
     this.transport = transport;
     this.store = store;
+    this.storeMs = storeMs;
+  }
+
+  /** Waits for the browser's storage, and stops using it if it never answers. */
+  private async stored<T>(work: Promise<T>, otherwise: T): Promise<T> {
+    const settled = work.catch(() => otherwise);
+    // In steps, because time during which a phone froze the page does not count.
+    for (let step = 0; step < 5; step++) {
+      const answer = await Promise.race([settled, new Promise<typeof this>((resolve) => setTimeout(() => resolve(this), this.storeMs / 5))]);
+      if (answer !== this) return answer as T;
+    }
+    this.store = null;
+    return otherwise;
   }
 
   subscribe = (listener: () => void) => {
@@ -169,7 +185,7 @@ export class UploadQueue {
     this.node = node;
     this.ready = true;
     if (!known) {
-      const restored = await this.store?.restore(node).catch(() => []) ?? [];
+      const restored = this.store ? await this.stored(this.store.restore(node), []) : [];
       for (const { file, added, state, error, ...record } of restored) {
         if (this.entries.some((entry) => entry.item.id === record.id)) continue;
         const status = state === 'cancelled' ? 'cancelled' : !file ? 'missing' : state === 'failed' ? 'failed' : 'waiting';
@@ -292,6 +308,16 @@ export class UploadQueue {
     this.pump();
   }
 
+  /** Forgets everything, here and in the browser's storage. Call after logging out. */
+  reset() {
+    this.ready = false;
+    for (const entry of this.entries) this.stop(entry);
+    this.entries = [];
+    this.savedSinceIdle = 0;
+    void this.store?.clear().catch(() => undefined);
+    this.emit();
+  }
+
   /** Call when the page comes back to the front or the network returns. */
   wake() {
     this.background = false;
@@ -334,8 +360,26 @@ export class UploadQueue {
     for (const [subdir, group] of groups) {
       for (let i = 0; i < group.length; i += CHECK_BATCH) {
         const batch = group.slice(i, i + CHECK_BATCH);
-        // If the host cannot say, sending the file finds out what is wrong.
-        const saved = await this.transport.check(subdir, batch.map((e) => e.item)).catch(() => []);
+        let saved: string[] = [];
+        try {
+          saved = await this.transport.check(subdir, batch.map((e) => e.item));
+        } catch (error) {
+          const status = error instanceof ApiError ? error.status : 0;
+          if (!status || status === 401) {
+            // Sending now could leave a second copy on the host, so ask again once
+            // it is back, or once the page has asked for the PIN.
+            for (const e of [...groups.values()].flat()) e.held = false;
+            if (status) {
+              this.ready = false;
+            } else if (this.ready) {
+              this.offline = true;
+              this.reconnectSoon();
+            }
+            this.emit();
+            return;
+          }
+          // For any other reason, sending the file finds out what is wrong.
+        }
         const found: Entry[] = [];
         batch.forEach((entry, n) => {
           entry.held = false;
@@ -375,7 +419,8 @@ export class UploadQueue {
     const { id } = entry.item;
     // Another tab may have continued this upload while the phone had this one
     // frozen. A failing store says nothing, so it does not stop the upload.
-    if (this.store && await entry.recorded && !(await this.store.owns(id).catch(() => true))) {
+    const mine = async () => !(await entry.recorded) || !this.store || this.store.owns(id);
+    if (this.store && !(await this.stored(mine(), true))) {
       if (this.entries.includes(entry) && entry.item.status === 'uploading' && !entry.handle) {
         this.entries = this.entries.filter((e) => e !== entry);
         this.pump();

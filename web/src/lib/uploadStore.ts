@@ -4,6 +4,8 @@
 
 /** Larger files are remembered without a copy, to spare the device's storage. */
 export const MAX_COPY_BYTES = 50 * 1024 * 1024;
+/** Unfinished uploads this old have been abandoned. */
+const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 export interface StoredUpload {
   id: string;
@@ -27,6 +29,8 @@ export interface UploadStore {
   save(records: Omit<StoredUpload, 'owner'>[]): Promise<void>;
   copyFile(id: string, file: Blob): Promise<void>;
   remove(ids: string[]): Promise<void>;
+  /** Removes everything, whichever tab or host it belongs to. */
+  clear(): Promise<void>;
   /** False when another tab has taken the upload over. */
   owns(id: string): Promise<boolean>;
 }
@@ -54,6 +58,8 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
 export function newId(): string {
   return Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join('-');
 }
+
+export const abandoned = (record: Pick<StoredUpload, 'added'>, now = Date.now()) => now - record.added > KEEP_MS;
 
 export function createUploadStore(): UploadStore {
   const owner = newId();
@@ -93,7 +99,12 @@ export function createUploadStore(): UploadStore {
       const done = settled(tx);
       const items = tx.objectStore(ITEMS);
       const records = await result(items.getAll() as IDBRequest<StoredUpload[]>);
-      const mine = records.filter((record) => record.node === node && record.owner !== owner && !live.has(record.owner));
+      const free = records.filter((record) => record.owner !== owner && !live.has(record.owner));
+      for (const { id } of free.filter((record) => abandoned(record))) {
+        items.delete(id);
+        tx.objectStore(FILES).delete(id);
+      }
+      const mine = free.filter((record) => record.node === node && !abandoned(record));
       const files = mine.map((record) => {
         items.put({ ...record, owner });
         return result(tx.objectStore(FILES).get(record.id) as IDBRequest<Blob | undefined>);
@@ -123,6 +134,13 @@ export function createUploadStore(): UploadStore {
         tx.objectStore(ITEMS).delete(id);
         tx.objectStore(FILES).delete(id);
       }
+      await settled(tx);
+    },
+
+    async clear() {
+      const tx = (await open()).transaction([ITEMS, FILES], 'readwrite');
+      tx.objectStore(ITEMS).clear();
+      tx.objectStore(FILES).clear();
       await settled(tx);
     },
 

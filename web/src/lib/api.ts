@@ -156,6 +156,8 @@ export async function checkUploads(subdir: string, files: { name: string; size: 
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ subdir, files: files.map(({ name, size, modified }) => ({ name, size, modified })) }),
+    // Long enough for a disk that has to wake up first.
+    signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw await parseError(res);
   return ((await res.json()) as { saved: string[] }).saved;

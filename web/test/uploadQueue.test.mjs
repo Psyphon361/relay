@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/lib/api.ts';
 import { pickNext, totals, UploadQueue } from '../src/lib/uploadQueue.ts';
+import { abandoned } from '../src/lib/uploadStore.ts';
 
 const MB = 1024 * 1024;
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -55,6 +56,7 @@ function fakeStorage() {
         async save(records) { for (const r of records) items.set(r.id, { ...r, owner }); },
         async copyFile(id, file) { if (items.has(id)) files.set(id, file); },
         async remove(ids) { for (const id of ids) { items.delete(id); files.delete(id); } },
+        async clear() { items.clear(); files.clear(); },
         async owns(id) { return items.get(id)?.owner === owner; },
       };
     },
@@ -323,10 +325,90 @@ test('a tab woken after another one took over sends nothing twice', async () => 
 test('uploads work without browser storage', async () => {
   const broken = async () => { throw new Error('denied'); };
   const host = fakeHost();
-  const queue = await newQueue(host, { restore: broken, save: broken, copyFile: broken, remove: broken, owns: broken });
+  const queue = await newQueue(host, { restore: broken, save: broken, copyFile: broken, remove: broken, clear: broken, owns: broken });
   queue.add([fakeFile('a')], '');
   await tick();
   host.running.get('a').finish();
   await tick();
   assert.deepEqual(statuses(queue), { a: 'saved' });
+});
+
+test('uploads do not wait for browser storage that never answers', async () => {
+  const never = () => new Promise(() => {});
+  const host = fakeHost();
+  const queue = new UploadQueue(host, { restore: never, save: never, copyFile: never, remove: never, clear: never, owns: never }, 50);
+  const started = queue.start('node', 1);
+  queue.add([fakeFile('a'), fakeFile('b')], '');
+  await started;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(host.sent, ['a']);
+  // It is not waited for again.
+  host.running.get('a').finish();
+  await tick();
+  assert.deepEqual(host.sent, ['a', 'b']);
+});
+
+test('a file is not sent twice because the host could not be asked', async () => {
+  for (const error of [new TypeError('Failed to fetch'), new ApiError(401, 'unauthorized', 'unauthorized')]) {
+    const host = fakeHost();
+    const queue = await newQueue(host);
+    queue.add([fakeFile('a'), fakeFile('b')], '');
+    queue.add([fakeFile('c')], 'trip');
+    await tick();
+    // The host saves it, but the answer is lost and so is the next question.
+    host.saved.set('a', 'a');
+    const { check } = host;
+    host.check = async () => { throw error; };
+    host.running.get('a').fail('network_error');
+    queue.add([fakeFile('d')], 'trip');
+    await tick();
+    assert.deepEqual(host.sent, ['a', 'b', 'c']);
+    assert.equal(statuses(queue).a, 'waiting');
+    assert.equal(statuses(queue).d, 'waiting');
+    host.check = check;
+    if (error instanceof ApiError) await queue.start('node', 3);
+    else queue.wake();
+    await tick();
+    assert.deepEqual(host.sent, ['a', 'b', 'c', 'd']);
+    assert.equal(statuses(queue).a, 'already');
+  }
+});
+
+test('a host that cannot answer the question is sent the file anyway', async () => {
+  const host = fakeHost();
+  const queue = await newQueue(host);
+  host.check = async () => { throw new ApiError(500, 'unavailable'); };
+  queue.add([fakeFile('a')], '');
+  await tick();
+  assert.deepEqual(host.sent, ['a']);
+});
+
+test('logging out stops uploads and leaves nothing behind', async () => {
+  const storage = fakeStorage();
+  const host = fakeHost();
+  const queue = await newQueue(host, storage.tab(), 1);
+  let idle = 0;
+  queue.onIdle = () => { idle++; };
+  queue.add(['a', 'b', 'c'].map((n) => fakeFile(n)), '');
+  await tick();
+  host.running.get('a').finish();
+  await tick();
+  queue.cancel(idOf(queue, 'c'));
+  await tick();
+  assert.ok(storage.files.size > 0);
+  queue.reset();
+  await tick();
+  assert.deepEqual(statuses(queue), {});
+  assert.equal(storage.items.size + storage.files.size + host.running.size + idle, 0);
+  // The next person starts with an empty list.
+  await queue.start('node', 1);
+  queue.add([fakeFile('d')], '');
+  await tick();
+  assert.deepEqual(statuses(queue), { d: 'uploading' });
+});
+
+test('unfinished uploads are kept for 30 days', () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(abandoned({ added: 0 }, 30 * day), false);
+  assert.equal(abandoned({ added: 0 }, 30 * day + 1), true);
 });

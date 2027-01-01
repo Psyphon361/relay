@@ -283,6 +283,8 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     await logout();
+    // On a shared device, the next person must not find these files.
+    uploads.reset();
     clearSession();
   }, [clearSession]);
 
