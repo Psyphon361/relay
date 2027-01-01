@@ -23,12 +23,13 @@ type publicPeer struct {
 	Online     bool   `json:"online"`
 	SeesTheirs bool   `json:"seesTheirFiles"`
 	CanSeeOurs bool   `json:"canSeeYourFiles"`
+	Problem    string `json:"problem,omitempty"`
 }
 
 // pairedPeers lists both directions: configured peers, then devices that only
 // hold a grant. It runs under mutationMu and never exposes tokens.
 func (s *Server) pairedPeers(cfg config.Config) []publicPeer {
-	// If the grants cannot be read, peerAuthenticated rejects them all too.
+	// If the grants cannot be read, authenticatePeer rejects them all too.
 	var grants, names map[string]string
 	if s.loadPeerTokens() == nil {
 		grants, names = s.peerTokens, s.peerNames
@@ -40,7 +41,7 @@ func (s *Server) pairedPeers(cfg config.Config) []publicPeer {
 	for _, peer := range cfg.Peers {
 		_, inbound := grants[peer.ID]
 		listed[peer.ID] = true
-		peers = append(peers, publicPeer{peer.ID, peer.Name, peer.BaseURL, s.peerOnline[peer.ID], true, inbound})
+		peers = append(peers, publicPeer{peer.ID, peer.Name, peer.BaseURL, s.peerOnline[peer.ID], true, inbound, s.peerProblem[peer.ID]})
 	}
 	for _, id := range slices.Sorted(maps.Keys(grants)) {
 		if listed[id] {
@@ -102,6 +103,12 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		method, handler = http.MethodPost, s.handlePairCode
 	case "/api/v1/admin/peers/pair":
 		method, handler = http.MethodPost, s.handlePairPeer
+	case "/api/v1/admin/peers/address":
+		method, handler = http.MethodPost, s.handlePeerAddress
+		// Nothing stops a device from using "address" as its ID.
+		if r.Method == http.MethodDelete {
+			method, handler = http.MethodDelete, s.handleDeletePeer
+		}
 	default:
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/roots/"):
@@ -136,10 +143,11 @@ func (s *Server) validateStorage(cfg *config.Config) error {
 		return err
 	}
 	if s.ConfigPath != "" {
-		if err := config.ValidateStorage(s.tokenPath(), cfg); err != nil {
-			return err
+		for _, path := range []string{s.tokenPath(), s.namesPath(), s.identityPath()} {
+			if err := config.ValidateStorage(path, cfg); err != nil {
+				return err
+			}
 		}
-		return config.ValidateStorage(s.namesPath(), cfg)
 	}
 	return nil
 }
@@ -326,11 +334,16 @@ func (s *Server) writePeers(w http.ResponseWriter, r *http.Request, status int) 
 }
 
 func (s *Server) handlePairCode(w http.ResponseWriter, r *http.Request) {
-	code, expiry, err := s.pairing.GenerateCode()
+	if s.identity == nil {
+		apiError(w, http.StatusInternalServerError, "pairing_failed")
+		return
+	}
+	secret, expiry, err := s.pairing.GenerateCode()
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, "pairing_failed")
 		return
 	}
+	code := secret + federation.PairingCheck(secret, s.identity.Hash)
 	writeJSON(w, http.StatusOK, map[string]any{"code": code, "expiresAt": expiry.UTC()})
 }
 
@@ -343,9 +356,18 @@ func (s *Server) handlePairPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.configSnapshot()
-	peer, err := federation.PairWithPeer(r.Context(), s.PeerClient, body.BaseURL, body.Code, cfg.NodeID, cfg.NodeName)
+	peer, err := federation.PairWithPeer(r.Context(), s.PeerClient, s.identity, body.BaseURL, body.Code, cfg.NodeID, cfg.NodeName)
 	if err != nil {
-		apiError(w, http.StatusBadRequest, "pairing_failed")
+		code := "pairing_failed"
+		switch {
+		case errors.Is(err, federation.ErrPeerOutdated):
+			code = "peer_outdated"
+		case errors.Is(err, federation.ErrCodeMismatch):
+			code = "code_mismatch"
+		case errors.Is(err, federation.ErrPeerRefused):
+			code = "invalid_code"
+		}
+		apiError(w, http.StatusBadRequest, code)
 		return
 	}
 	s.mutationMu.Lock()
@@ -356,6 +378,8 @@ func (s *Server) handlePairPeer(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		s.cfgMu.Lock()
 		s.peerOnline[peer.ID] = true
+		s.setPeerProblem(peer, nil)
+		delete(s.recovery, peer.ID)
 		s.cfgMu.Unlock()
 	}
 	s.mutationMu.Unlock()
@@ -364,6 +388,43 @@ func (s *Server) handlePairPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writePeers(w, r, http.StatusCreated)
+}
+
+// handlePeerAddress moves a paired device to an address typed by the user. The
+// device must prove itself there, so no pairing code is needed.
+func (s *Server) handlePeerAddress(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID      string `json:"id"`
+		BaseURL string `json:"baseUrl"`
+	}
+	if !decodeAdmin(w, r, &body) {
+		return
+	}
+	baseURL, err := federation.NormalizePeerAddress(body.BaseURL)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "invalid_address")
+		return
+	}
+	peers := s.configSnapshot().Peers
+	pos := slices.IndexFunc(peers, func(peer config.PeerConfig) bool { return peer.ID == body.ID })
+	if pos < 0 {
+		apiError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	moved, err := s.confirmPeer(r.Context(), peers[pos], baseURL, false)
+	if err != nil {
+		code := "address_failed"
+		switch {
+		case errors.Is(err, federation.ErrPeerOutdated):
+			code = "peer_outdated"
+		case errors.Is(err, federation.ErrCertificateChanged), errors.Is(err, federation.ErrPeerRefused):
+			code = "wrong_device"
+		}
+		apiError(w, http.StatusBadRequest, code)
+		return
+	}
+	s.peerFound(moved)
+	s.writePeers(w, r, http.StatusOK)
 }
 
 func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
@@ -402,6 +463,8 @@ func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
 		}
 		s.cfgMu.Lock()
 		delete(s.peerOnline, id)
+		delete(s.peerProblem, id)
+		delete(s.recovery, id)
 		s.cfgMu.Unlock()
 	}
 	s.mutationMu.Unlock()

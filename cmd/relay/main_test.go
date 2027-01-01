@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -95,6 +96,45 @@ func TestRunHTTP(t *testing.T) {
 	t.Run("without roots", func(t *testing.T) { testRunHTTP(t, false) })
 }
 
+func TestRunRejectsDamagedIdentity(t *testing.T) {
+	dir := t.TempDir()
+	identity := filepath.Join(dir, "relay.identity.pem")
+	if err := os.WriteFile(identity, []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseFlags([]string{"--config", filepath.Join(dir, "relay.json"), "--cache-dir", t.TempDir(), "--port", "0", "--no-mdns", "--no-open"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = run(t.Context(), opts, io.Discard, func(string) { t.Error("server started with a damaged identity") })
+	if err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Fatalf("damaged identity: %v", err)
+	}
+	if data, err := os.ReadFile(identity); err != nil || string(data) != "damaged" {
+		t.Fatalf("damaged identity was replaced: %q %v", data, err)
+	}
+}
+
+func TestListenSettings(t *testing.T) {
+	first, err := listenSettings(60000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	taken := first.Addr().(*net.TCPAddr)
+	if !taken.IP.IsLoopback() {
+		t.Fatalf("settings listen on %s", taken)
+	}
+	second, err := listenSettings(taken.Port - settingsPortOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if addr := second.Addr().(*net.TCPAddr); !addr.IP.IsLoopback() || addr.Port == taken.Port {
+		t.Fatalf("settings listen on %s", addr)
+	}
+}
+
 func testRunHTTP(t *testing.T, withRoot bool) {
 	settings := filepath.Join(t.TempDir(), "relay.json")
 	args := []string{"--config", settings, "--cache-dir", t.TempDir(), "--port", "0", "--name", "Test Relay", "--no-mdns", "--no-open"}
@@ -175,6 +215,35 @@ func testRunHTTP(t *testing.T, withRoot bool) {
 	if !withRoot && len(snapshot.Movies) != 0 {
 		t.Fatalf("unexpected movies: %+v", snapshot.Movies)
 	}
+	// Settings has its own port, bound to this computer.
+	var local struct {
+		SettingsPort int `json:"settingsPort"`
+	}
+	get("/api/v1/info", &local)
+	settingsURL := "http://127.0.0.1:" + strconv.Itoa(local.SettingsPort)
+	for endpoint, want := range map[string]int{localURL: 403, settingsURL: 200} {
+		resp, err := client.Get(endpoint + "/api/v1/admin/config")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("settings at %s returned %d", endpoint, resp.StatusCode)
+		}
+	}
+	// The same port answers TLS, for paired devices only.
+	secure := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	defer secure.CloseIdleConnections()
+	for endpoint, want := range map[string]int{"/api/v1/peer/library": 401, "/api/v1/info": 404, "/api/v1/admin/config": 404, "/": 404} {
+		resp, err := secure.Get("https://" + address.Host + endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want || resp.TLS.Version != tls.VersionTLS13 {
+			t.Fatalf("TLS %s returned %d", endpoint, resp.StatusCode)
+		}
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -188,11 +257,93 @@ func testRunHTTP(t *testing.T, withRoot bool) {
 		conn.Close()
 		t.Fatal("listener remained open after shutdown")
 	}
-	if !strings.Contains(banner.String(), "http://localhost:"+address.Port()) || !strings.Contains(banner.String(), "PIN required: false") {
+	if conn, err := net.DialTimeout("tcp", strings.TrimPrefix(settingsURL, "http://"), time.Second); err == nil {
+		conn.Close()
+		t.Fatal("settings listener remained open after shutdown")
+	}
+	if !strings.Contains(banner.String(), "http://localhost:"+address.Port()) || !strings.Contains(banner.String(), "Settings: http://localhost:"+strconv.Itoa(local.SettingsPort)) || !strings.Contains(banner.String(), "PIN required: false") {
 		t.Fatalf("unexpected banner: %s", banner.String())
 	}
 	persisted, err := config.LoadOrInit(settings)
 	if err != nil || persisted.Port != 8080 {
 		t.Fatalf("ephemeral port was persisted: %+v, %v", persisted, err)
+	}
+}
+
+// serveTest runs two servers, each with one active request. Its handler gets
+// the index of the server.
+func serveTest(t *testing.T, timeout time.Duration, handler func(int, *http.Request)) (servers []*http.Server, listeners []net.Listener, cancel func(), requests, done chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	requests, done = make(chan error, 2), make(chan error, 1)
+	active := make(chan struct{}, 2)
+	both := make(map[*http.Server]net.Listener)
+	for i := range 2 {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active <- struct{}{}
+			handler(i, r)
+		})}
+		servers, listeners = append(servers, server), append(listeners, listener)
+		both[server] = listener
+	}
+	go func() { done <- serveAll(ctx, timeout, both) }()
+	for _, listener := range listeners {
+		go func() {
+			client := &http.Client{Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			resp, err := client.Get("http://" + listener.Addr().String())
+			if err == nil {
+				resp.Body.Close()
+			}
+			requests <- err
+		}()
+	}
+	for range 2 {
+		<-active
+	}
+	return servers, listeners, cancel, requests, done
+}
+
+func TestServeAllFinishesActiveRequests(t *testing.T) {
+	for _, failing := range []int{-1, 0, 1} {
+		// Each request ends only once the other server is shutting down too.
+		stopping := []chan struct{}{make(chan struct{}), make(chan struct{})}
+		servers, listeners, cancel, requests, done := serveTest(t, 30*time.Second, func(i int, _ *http.Request) { <-stopping[1-i] })
+		for i, server := range servers {
+			server.RegisterOnShutdown(func() { close(stopping[i]) })
+		}
+		if failing < 0 {
+			cancel()
+		} else {
+			listeners[failing].Close()
+		}
+		for range 2 {
+			if err := <-requests; err != nil {
+				t.Errorf("server %d failed, active request: %v", failing, err)
+			}
+		}
+		if err := <-done; (err != nil) != (failing >= 0) {
+			t.Errorf("server %d failed: %v", failing, err)
+		}
+		cancel()
+	}
+}
+
+func TestServeAllCutsOffStuckRequests(t *testing.T) {
+	_, _, cancel, requests, done := serveTest(t, 100*time.Millisecond, func(_ int, r *http.Request) { <-r.Context().Done() })
+	cancel()
+	for range 2 {
+		if err := <-requests; err == nil {
+			t.Error("stuck request finished")
+		}
+	}
+	err := <-done
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || strings.Count(err.Error(), context.DeadlineExceeded.Error()) != 2 || len(joined.Unwrap()) != 2 {
+		t.Fatalf("both timeouts should be reported: %v", err)
 	}
 }

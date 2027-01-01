@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,6 +26,8 @@ import (
 	"relay/internal/server"
 	"relay/internal/thumbs"
 )
+
+const settingsPortOffset = 10000
 
 type options struct {
 	dirs      []string
@@ -232,6 +235,17 @@ func loadConfig(opts options) (*config.Config, error) {
 	return cfg, nil
 }
 
+// listenSettings opens the port for Settings, which only this computer can reach.
+// It is predictable so that it can be bookmarked, unless that port is taken.
+func listenSettings(port int) (net.Listener, error) {
+	if port += settingsPortOffset; port <= 65535 {
+		if listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err == nil {
+			return listener, nil
+		}
+	}
+	return net.Listen("tcp4", "127.0.0.1:0")
+}
+
 func run(ctx context.Context, opts options, output io.Writer, ready func(string)) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -260,32 +274,43 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	}
 	defer listener.Close()
 	cfg.Port = listener.Addr().(*net.TCPAddr).Port
-	ips, err := network.DetectLANIPs()
-	if err != nil {
-		fmt.Fprintf(output, "Warning: LAN discovery: %v\n", err)
+	monitor := network.NewMonitor(cfg.NodeName, cfg.Hostname, cfg.NodeID, cfg.Port, !opts.noMDNS)
+	defer monitor.Stop()
+	status := monitor.Check()
+	if status.ScanErr != nil {
+		fmt.Fprintf(output, "Warning: LAN discovery: %v\n", status.ScanErr)
 	}
-	urls, mdnsURL := network.BuildShareURLs(ips, cfg.Port, cfg.Hostname)
-	if opts.noMDNS {
-		mdnsURL = ""
-	} else {
-		stop, err := network.StartMDNS(cfg.NodeName, cfg.Hostname, cfg.NodeID, cfg.Port)
-		if err != nil {
-			fmt.Fprintf(output, "Warning: mDNS: %v\n", err)
-			mdnsURL = ""
-		} else {
-			defer stop()
-		}
+	if status.MDNSErr != nil {
+		fmt.Fprintf(output, "Warning: mDNS: %v\n", status.MDNSErr)
 	}
+	urls, mdnsURL := shareURLs(cfg, status)
 	app := server.New(cfg, roots, indexer, server.InfoProvider{URLs: urls, MDNSURL: mdnsURL},
 		&thumbs.Generator{CacheDir: cfg.CacheDir}, archive.Streamer{})
 	app.ConfigPath = path
 	app.OnShutdown = stop
+	if !opts.noMDNS {
+		app.Discover = func(ctx context.Context) []network.Announcement {
+			return network.BrowseRelays(ctx, time.Second)
+		}
+	}
+	defer app.Close()
+	tlsConfig, err := app.LoadIdentity()
+	if err != nil {
+		return err
+	}
+	split := network.NewSplitListener(listener.(*net.TCPListener), tlsConfig)
+	defer split.Close()
+	settingsListener, err := listenSettings(cfg.Port)
+	if err != nil {
+		return err
+	}
+	defer settingsListener.Close()
+	app.SettingsPort = settingsListener.Addr().(*net.TCPAddr).Port
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	settingsServer := &http.Server{Handler: app.SettingsHandler(), ReadHeaderTimeout: 10 * time.Second}
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)
-	printBanner(output, cfg, browserURL, urls, mdnsURL)
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- httpServer.Serve(listener) }()
+	printBanner(output, cfg, browserURL, "http://localhost:"+strconv.Itoa(app.SettingsPort), urls, mdnsURL)
 	if ready != nil {
 		ready(localURL)
 	} else if !opts.noOpen && requestedPort != 0 {
@@ -293,22 +318,74 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 			fmt.Fprintf(output, "Warning: open browser: %v\n", err)
 		}
 	}
-	select {
-	case err := <-serveDone:
-		return err
-	case <-ctx.Done():
+	// Started last because it also writes to output.
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		watchNetwork(ctx, monitor, app, cfg, output)
+	}()
+	defer func() {
+		stop()
+		<-watchDone
+	}()
+	return serveAll(ctx, 10*time.Second, map[*http.Server]net.Listener{httpServer: split, settingsServer: settingsListener})
+}
+
+// serveAll runs the servers until ctx is canceled or one of them stops, then
+// shuts them all down at the same time. Requests that are still active after
+// the timeout are cut off.
+func serveAll(ctx context.Context, timeout time.Duration, servers map[*http.Server]net.Listener) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	errs := make(chan error, 2*len(servers))
+	var wait sync.WaitGroup
+	for server, listener := range servers {
+		wait.Go(func() {
+			defer stop()
+			if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+				errs <- err
+			}
+		})
+		wait.Go(func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				errs <- err
+				_ = server.Close()
+			}
+		})
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		_ = httpServer.Close()
-		<-serveDone
-		return err
+	wait.Wait()
+	close(errs)
+	var failures []error
+	for err := range errs {
+		failures = append(failures, err)
 	}
-	if err := <-serveDone; !errors.Is(err, http.ErrServerClosed) {
-		return err
+	return errors.Join(failures...)
+}
+
+func shareURLs(cfg *config.Config, status network.Status) (urls []string, mdnsURL string) {
+	urls, mdnsURL = network.BuildShareURLs(status.IPs, cfg.Port, cfg.Hostname)
+	if !status.MDNS {
+		mdnsURL = ""
 	}
-	return nil
+	return urls, mdnsURL
+}
+
+// watchNetwork keeps the advertised addresses current until ctx is canceled, and
+// looks for paired devices again after each change.
+func watchNetwork(ctx context.Context, monitor *network.Monitor, app *server.Server, cfg *config.Config, output io.Writer) {
+	monitor.Run(ctx, func(status network.Status) {
+		urls, mdnsURL := shareURLs(cfg, status)
+		app.SetInfo(server.InfoProvider{URLs: urls, MDNSURL: mdnsURL})
+		app.RetryPeers()
+		if len(urls) == 0 {
+			fmt.Fprintln(output, "Network changed. LAN: unavailable")
+			return
+		}
+		fmt.Fprintf(output, "Network changed. LAN: %s\n", strings.Join(urls, ", "))
+	})
 }
 
 func openBrowser(url string) error {
@@ -328,8 +405,8 @@ func openBrowser(url string) error {
 	return nil
 }
 
-func printBanner(output io.Writer, cfg *config.Config, localURL string, urls []string, mdnsURL string) {
-	fmt.Fprintf(output, "Relay — %s\nLocal: %s\n", cfg.NodeName, localURL)
+func printBanner(output io.Writer, cfg *config.Config, localURL, settingsURL string, urls []string, mdnsURL string) {
+	fmt.Fprintf(output, "Relay — %s\nLocal: %s\nSettings: %s (this computer only)\n", cfg.NodeName, localURL, settingsURL)
 	if len(urls) == 0 {
 		fmt.Fprintln(output, "LAN: unavailable")
 	}

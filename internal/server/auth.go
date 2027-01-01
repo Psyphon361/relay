@@ -59,23 +59,29 @@ func remoteIP(remote string) string {
 }
 
 func (s *Server) allowAttempt(ip string, now time.Time) bool {
+	return s.allowAttempts(ip, 5, now)
+}
+
+// allowAttempts counts one attempt for key unless it has reached limit in the
+// last minute.
+func (s *Server) allowAttempts(key string, limit int, now time.Time) bool {
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	cutoff := now.Add(-time.Minute)
-	for key, attempts := range s.attempts {
+	for id, attempts := range s.attempts {
 		for len(attempts) > 0 && !attempts[0].After(cutoff) {
 			attempts = attempts[1:]
 		}
 		if len(attempts) == 0 {
-			delete(s.attempts, key)
+			delete(s.attempts, id)
 		} else {
-			s.attempts[key] = attempts
+			s.attempts[id] = attempts
 		}
 	}
-	if len(s.attempts[ip]) >= 5 {
+	if len(s.attempts[key]) >= limit {
 		return false
 	}
-	s.attempts[ip] = append(s.attempts[ip], now)
+	s.attempts[key] = append(s.attempts[key], now)
 	return true
 }
 

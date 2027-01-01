@@ -32,7 +32,7 @@ func TestLANAddressSelection(t *testing.T) {
 			t.Errorf("queried inactive or virtual interface %q", iface.Name)
 		}
 		for _, ip := range ips {
-			addrs = append(addrs, &net.IPNet{IP: net.ParseIP(ip)})
+			addrs = append(addrs, &net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(24, 32)})
 		}
 		return addrs, nil
 	})
@@ -42,6 +42,9 @@ func TestLANAddressSelection(t *testing.T) {
 	want := []string{"10.2.0.1", "172.16.0.1", "172.31.0.8", "192.168.1.2", "192.168.1.10", "8.8.8.8", "172.15.0.1", "172.32.0.1"}
 	if got := orderedIPs(lan); !slices.Equal(got, want) {
 		t.Fatalf("addresses = %v, want %v", got, want)
+	}
+	if got := lan[1].nets[0].Masked().String(); got != "192.168.1.0/24" || len(lan[1].nets) != len(lan[1].ips) {
+		t.Fatalf("subnets: %v", lan[1].nets)
 	}
 	slices.Reverse(lan)
 	if got := orderedIPs(lan); !slices.Equal(got, want) {

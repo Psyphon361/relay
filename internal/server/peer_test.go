@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,14 +30,15 @@ func addConfigPeer(t *testing.T, s *Server, peer config.PeerConfig) {
 	}
 }
 
+// grantPeer pairs a device whose certificate is "cert " followed by its ID.
 func grantPeer(t *testing.T, s *Server, id, name string) (int, string) {
 	t.Helper()
 	code := decodeResponse[struct{ Code string }](t, loopbackRequest(s, "POST", "/api/v1/admin/peers/pair-code", nil), 200)
-	body, err := json.Marshal(map[string]string{"code": code.Code, "peerId": id, "peerName": name})
+	body, err := json.Marshal(map[string]string{"code": code.Code[:6], "peerId": id, "peerName": name})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := request(s, "POST", "/api/v1/peer/pair", bytes.NewReader(body), nil)
+	w := tlsRequest(s, "POST", "/api/v1/peer/pair", "", "cert "+id, bytes.NewReader(body))
 	var grant struct{ Token string }
 	_ = json.Unmarshal(w.Body.Bytes(), &grant)
 	return w.Code, grant.Token
@@ -62,7 +64,7 @@ func TestAdminListsBothPeerDirections(t *testing.T) {
 		}
 	}
 
-	// The token file keeps its original format for older binaries.
+	// Older binaries can still read the token file.
 	data, err := os.ReadFile(s.tokenPath())
 	if err != nil {
 		t.Fatal(err)
@@ -138,11 +140,7 @@ func TestDeleteGrantOnlyPeer(t *testing.T) {
 		t.Fatalf("grant: %d", status)
 	}
 	access := func() int {
-		r := httptest.NewRequest("GET", "http://relay.local/api/v1/peer/library", nil)
-		r.Header.Set("Authorization", "Bearer "+token)
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
-		return w.Code
+		return tlsRequest(s, "GET", "/api/v1/peer/library", token, "cert "+id, nil).Code
 	}
 	if code := access(); code != 200 {
 		t.Fatalf("granted access: %d", code)
@@ -158,12 +156,29 @@ func TestDeleteGrantOnlyPeer(t *testing.T) {
 	}
 }
 
+func TestDeletePeerCalledAddress(t *testing.T) {
+	s, _ := newConfiguredTestServer(t, "node", "1234")
+	addConfigPeer(t, s, config.PeerConfig{ID: "address", Name: "Outbound", BaseURL: "http://192.168.1.50:8080", Token: oldToken})
+	status, token := grantPeer(t, s, "address", "Inbound")
+	if status != 200 {
+		t.Fatalf("grant: %d", status)
+	}
+	w := loopbackRequest(s, "DELETE", "/api/v1/admin/peers/address", nil)
+	if result := decodeResponse[struct{ Paired []publicPeer }](t, w, 200); len(result.Paired) != 0 {
+		t.Fatalf("still paired: %+v", result.Paired)
+	}
+	if code := tlsRequest(s, "GET", "/api/v1/peer/library", token, "cert address", nil).Code; code != 401 {
+		t.Fatalf("access after removal: %d", code)
+	}
+}
+
 // switchablePeer is a peer whose reachability tests can change while probes run.
 type switchablePeer struct {
 	mu     sync.Mutex
 	online bool
 	hang   chan struct{} // when set, requests wait for it to close
 	calls  int
+	lan    *fakeLAN
 }
 
 func (p *switchablePeer) set(online bool, hang chan struct{}) {
@@ -178,7 +193,7 @@ func (p *switchablePeer) count() int {
 	return p.calls
 }
 
-func (p *switchablePeer) RoundTrip(r *http.Request) (*http.Response, error) {
+func (p *switchablePeer) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	p.mu.Lock()
 	p.calls++
 	hang := p.hang
@@ -186,8 +201,8 @@ func (p *switchablePeer) RoundTrip(r *http.Request) (*http.Response, error) {
 	if hang != nil {
 		select {
 		case <-hang:
-		case <-r.Context().Done():
-			return nil, r.Context().Err()
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
 	p.mu.Lock()
@@ -195,14 +210,20 @@ func (p *switchablePeer) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !p.online {
 		return nil, errors.New("peer unavailable")
 	}
-	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"nodeId":"remote","nodeName":"Remote"}`))}, nil
+	return p.lan.dial(ctx, network, address)
+}
+
+func (p *switchablePeer) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	io.WriteString(w, `{"nodeId":"remote","nodeName":"Remote"}`)
 }
 
 func TestOfflinePeerIsProbedInBackground(t *testing.T) {
 	s, _ := newConfiguredTestServer(t, "node", "")
-	peer := &switchablePeer{}
-	s.PeerClient = &http.Client{Transport: peer}
-	addConfigPeer(t, s, config.PeerConfig{ID: "remote", Name: "Remote", BaseURL: "http://192.168.1.50:8080", Token: strings.Repeat("a", 64)})
+	peer := &switchablePeer{lan: newFakeLAN()}
+	identity := newTestIdentity(t)
+	peer.lan.serve(t, "192.168.1.50:8080", identity, peer)
+	s.PeerClient = &http.Client{Transport: &http.Transport{DialContext: peer.dial}}
+	addConfigPeer(t, s, config.PeerConfig{ID: "remote", Name: "Remote", BaseURL: "http://192.168.1.50:8080", Token: strings.Repeat("a", 64), CertHash: identity.Hash})
 
 	// load returns whether the merged library reports the peer online.
 	load := func(ctx context.Context) <-chan bool {

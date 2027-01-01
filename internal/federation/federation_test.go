@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -174,9 +175,19 @@ func TestPinPeerURL(t *testing.T) {
 	}
 }
 
+func testIdentity(t *testing.T) *Identity {
+	t.Helper()
+	identity, err := LoadOrCreateIdentity(filepath.Join(t.TempDir(), "identity.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity
+}
+
 func TestPairAndFetchPeer(t *testing.T) {
 	token := strings.Repeat("ab", 32)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sharer, viewer := testIdentity(t), testIdentity(t)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/peer/pair":
 			var payload map[string]string
@@ -200,15 +211,20 @@ func TestPairAndFetchPeer(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
+	server.TLS = sharer.ServerTLSConfig()
+	server.StartTLS()
 	defer server.Close()
+	// Peers are addressed by their plain HTTP URL and reached over TLS.
+	baseURL := "http://" + server.Listener.Addr().String()
 	client := NewPeerHTTPClient(time.Second, true)
 	defer client.CloseIdleConnections()
-	peer, err := PairWithPeer(context.Background(), client, server.URL+"/", "123456", "local", "Local")
-	if err != nil || peer.ID != "remote" || peer.Name != "Remote" || peer.BaseURL != server.URL || peer.Token != token {
+	code := "123456" + PairingCheck("123456", sharer.Hash)
+	peer, err := PairWithPeer(context.Background(), client, viewer, baseURL+"/", code, "local", "Local")
+	if err != nil || peer.ID != "remote" || peer.Name != "Remote" || peer.BaseURL != baseURL || peer.Token != token || peer.CertHash != sharer.Hash {
 		t.Fatalf("unexpected pairing result: %v", err)
 	}
 	var snapshot struct{ Items []string }
-	if err := FetchPeerLibrary(context.Background(), client, peer, &snapshot); err != nil ||
+	if err := FetchPeerLibrary(context.Background(), client, viewer, peer, &snapshot); err != nil ||
 		len(snapshot.Items) != 1 || snapshot.Items[0] != "movie" {
 		t.Fatalf("unexpected library response: %v", err)
 	}
