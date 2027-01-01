@@ -10,11 +10,18 @@ import {
   X,
 } from 'lucide-react';
 import { checkMedia } from '../lib/api.ts';
+import { allFolders, buildFolders, parentPath, type RootName } from '../lib/folders.ts';
 import { formatBytes } from '../lib/utils.ts';
 import type { MediaItem, PhotoAlbum } from '../types.ts';
+import { FolderView } from './FolderView.tsx';
+import { LayoutSwitch, useLayout } from './LayoutSwitch.tsx';
+import { MediaList, useSorted, type ListRow } from './MediaList.tsx';
 import { MediaThumb } from './MediaThumb.tsx';
 
+const layouts = ['grid', 'list', 'folders'] as const;
+
 interface PhotosViewProps {
+  rootName: RootName;
   showNodeName: boolean;
   photos: MediaItem[];
   albums: PhotoAlbum[];
@@ -28,6 +35,7 @@ interface PhotosViewProps {
 }
 
 export function PhotosView({
+  rootName,
   showNodeName,
   photos,
   albums,
@@ -41,33 +49,52 @@ export function PhotosView({
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string>('__all__');
   // Tracked by id, so files removed from the list don't switch the open photo.
   // The index is where to land if the open photo itself is removed.
-  const [lightbox, setLightbox] = useState<{ id: string; index: number } | null>(null);
+  const [lightbox, setLightbox] = useState<{ id: string; index: number; folder?: string } | null>(null);
   // Photo whose original the browser could not display, e.g. HEIC.
   const [failedPhotoId, setFailedPhotoId] = useState<string | null>(null);
 
+  const [layout, setLayout] = useLayout('photos', layouts);
+
   const filteredPhotos = useMemo(() => {
-    if (selectedAlbumKey === '__all__') return photos;
+    // Folders replace the albums, so an album chosen earlier must not hide any.
+    if (selectedAlbumKey === '__all__' || layout === 'folders') return photos;
     return photos.filter(
       (p) => JSON.stringify([p.nodeId, p.rootId, p.album || '']) === selectedAlbumKey,
     );
-  }, [photos, selectedAlbumKey]);
+  }, [photos, selectedAlbumKey, layout]);
+
+  const folders = useMemo(() => buildFolders(photos, rootName, showNodeName), [photos, rootName, showNodeName]);
+  const rows = useMemo(() => filteredPhotos.map((photo): ListRow => ({
+    id: photo.id, title: photo.name, fullName: photo.name,
+    place: [showNodeName && photo.nodeName, rootName(photo), ...parentPath(photo.relPath)].filter(Boolean).join('/'),
+    size: photo.size, time: Date.parse(photo.modTime), episodes: 0, thumbUrl: photo.thumbUrl || photo.streamUrl, kind: 'photo', file: photo,
+  })), [filteredPhotos, rootName, showNodeName]);
+  const { sorted, order, setOrder } = useSorted(rows);
+
+  // Next and previous follow what is on screen: the folder, or the sorted list.
+  const lightboxFolder = lightbox?.folder;
+  const sequence = useMemo(() => {
+    if (lightboxFolder !== undefined) return allFolders(folders).find((folder) => folder.key === lightboxFolder)?.items ?? [];
+    return layout === 'list' ? sorted.map((row) => row.file!) : filteredPhotos;
+  }, [lightboxFolder, folders, layout, sorted, filteredPhotos]);
+  const openPhoto = (photo: MediaItem, folder?: string) => setLightbox({ id: photo.id, index: 0, folder });
 
   let lightboxIndex: number | null = null;
-  if (lightbox && filteredPhotos.length > 0) {
-    const found = filteredPhotos.findIndex((p) => p.id === lightbox.id);
-    lightboxIndex = found >= 0 ? found : Math.min(lightbox.index, filteredPhotos.length - 1);
+  if (lightbox && sequence.length > 0) {
+    const found = sequence.findIndex((p) => p.id === lightbox.id);
+    lightboxIndex = found >= 0 ? found : Math.min(lightbox.index, sequence.length - 1);
   }
-  const showPhoto = (index: number) => setLightbox({ id: filteredPhotos[index].id, index });
+  const showPhoto = (index: number) => setLightbox({ id: sequence[index].id, index, folder: lightboxFolder });
   const closeLightbox = () => setLightbox(null);
 
   useEffect(() => {
     if (!lightbox) return;
     if (lightboxIndex === null) {
       closeLightbox();
-    } else if (lightboxIndex !== lightbox.index || filteredPhotos[lightboxIndex].id !== lightbox.id) {
+    } else if (lightboxIndex !== lightbox.index || sequence[lightboxIndex].id !== lightbox.id) {
       showPhoto(lightboxIndex);
     }
-  }, [lightbox, lightboxIndex, filteredPhotos]);
+  }, [lightbox, lightboxIndex, sequence]);
 
   const activeAlbum = useMemo(() => {
     if (selectedAlbumKey === '__all__') return null;
@@ -104,9 +131,9 @@ export function PhotosView({
       if (e.key === 'Escape') {
         closeLightbox();
       } else if (e.key === 'ArrowRight') {
-        showPhoto((lightboxIndex + 1) % filteredPhotos.length);
+        showPhoto((lightboxIndex + 1) % sequence.length);
       } else if (e.key === 'ArrowLeft') {
-        showPhoto((lightboxIndex - 1 + filteredPhotos.length) % filteredPhotos.length);
+        showPhoto((lightboxIndex - 1 + sequence.length) % sequence.length);
       }
     };
 
@@ -115,10 +142,10 @@ export function PhotosView({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKey);
     };
-  }, [lightboxIndex, filteredPhotos]);
+  }, [lightboxIndex, sequence]);
 
   const activePhoto =
-    lightboxIndex !== null ? filteredPhotos[lightboxIndex] ?? null : null;
+    lightboxIndex !== null ? sequence[lightboxIndex] ?? null : null;
   const previewOnly = activePhoto !== null && activePhoto.id === failedPhotoId;
 
   const handleImageError = (photo: MediaItem) => {
@@ -131,7 +158,7 @@ export function PhotosView({
   return (
     <div className="space-y-8">
       {/* Album Filter Strip */}
-      {albums.length > 0 && (
+      {albums.length > 0 && layout !== 'folders' && (
         <section>
           <div className="mb-3 flex items-baseline justify-between">
             <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
@@ -229,14 +256,15 @@ export function PhotosView({
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-baseline gap-2.5">
             <h2 className="truncate text-lg font-semibold tracking-tight text-zinc-100">
-              {activeAlbum ? activeAlbum.title : 'Photos'}
+              {activeAlbum && layout !== 'folders' ? activeAlbum.title : 'Photos'}
             </h2>
             <span className="font-mono text-xs text-zinc-500">
               {filteredPhotos.length}
             </span>
           </div>
 
-          {activeAlbum && (
+          <div className="flex flex-wrap items-center gap-2">
+          {activeAlbum && layout !== 'folders' && (
             <a
               href={activeAlbum.zipUrl}
               download
@@ -246,6 +274,8 @@ export function PhotosView({
               <span>Download Album (.zip)</span>
             </a>
           )}
+          {photos.length > 0 && <LayoutSwitch available={layouts} layout={layout} onChange={setLayout} />}
+          </div>
         </div>
 
         {filteredPhotos.length === 0 ? (
@@ -267,32 +297,23 @@ export function PhotosView({
               </button>
             )}
           </div>
+        ) : layout === 'list' ? (
+          <MediaList
+            rows={sorted}
+            columns={['size', 'time']}
+            order={order}
+            onOrder={setOrder}
+            onOpen={(id) => {
+              const photo = photos.find((p) => p.id === id);
+              if (photo) openPhoto(photo);
+            }}
+            onDownload={onDownload}
+          />
+        ) : layout === 'folders' ? (
+          <FolderView page="photos" folders={folders} columns={[3, 4, 6]} noun={['photo', 'photos']} renderItem={(photo, folder) => <PhotoTile key={photo.id} photo={photo} onOpen={() => openPhoto(photo, folder.key)} />} />
         ) : (
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3 md:grid-cols-4 lg:grid-cols-5">
-            {filteredPhotos.map((photo, idx) => (
-              <button
-                key={photo.id}
-                type="button"
-                onClick={() => showPhoto(idx)}
-                className="group relative overflow-hidden rounded-xl border border-white/[0.07] bg-[#111114] focus:ring-2 focus:ring-sky-400/50 focus:outline-none"
-              >
-                <MediaThumb
-                  src={photo.thumbUrl || photo.streamUrl}
-                  alt={photo.name}
-                  ext={photo.ext}
-                  size={photo.size}
-                  kind="photo"
-                  aspectClass="aspect-square"
-                  compact
-                  imgClassName="group-hover:scale-[1.04]"
-                />
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent p-2.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                  <p className="truncate text-left text-[11px] font-medium text-zinc-100">
-                    {photo.name}
-                  </p>
-                </div>
-              </button>
-            ))}
+            {filteredPhotos.map((photo) => <PhotoTile key={photo.id} photo={photo} onOpen={() => openPhoto(photo)} />)}
           </div>
         )}
       </section>
@@ -314,7 +335,7 @@ export function PhotosView({
                   {activePhoto.name}
                 </p>
                 <p className="truncate font-mono text-[11px] text-zinc-500">
-                  {lightboxIndex + 1} / {filteredPhotos.length} ·{' '}
+                  {lightboxIndex + 1} / {sequence.length} ·{' '}
                   {formatBytes(activePhoto.size)}
                   {activePhoto.album ? ` · ${activePhoto.album}` : ''}
                 </p>
@@ -360,14 +381,14 @@ export function PhotosView({
                 </p>
               )}
 
-              {filteredPhotos.length > 1 && (
+              {sequence.length > 1 && (
                 <>
                   <button
                     type="button"
                     onClick={() =>
                       showPhoto(
-                        (lightboxIndex - 1 + filteredPhotos.length) %
-                          filteredPhotos.length,
+                        (lightboxIndex - 1 + sequence.length) %
+                          sequence.length,
                       )
                     }
                     aria-label="Previous photo"
@@ -378,7 +399,7 @@ export function PhotosView({
                   <button
                     type="button"
                     onClick={() =>
-                      showPhoto((lightboxIndex + 1) % filteredPhotos.length)
+                      showPhoto((lightboxIndex + 1) % sequence.length)
                     }
                     aria-label="Next photo"
                     className="absolute top-1/2 right-2 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-6"
@@ -392,5 +413,31 @@ export function PhotosView({
           document.body,
         )}
     </div>
+  );
+}
+
+function PhotoTile({ photo, onOpen }: { photo: MediaItem; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="group relative overflow-hidden rounded-xl border border-white/[0.07] bg-[#111114] focus:ring-2 focus:ring-sky-400/50 focus:outline-none"
+    >
+      <MediaThumb
+        src={photo.thumbUrl || photo.streamUrl}
+        alt={photo.name}
+        ext={photo.ext}
+        size={photo.size}
+        kind="photo"
+        aspectClass="aspect-square"
+        compact
+        imgClassName="group-hover:scale-[1.04]"
+      />
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent p-2.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+        <p className="truncate text-left text-[11px] font-medium text-zinc-100">
+          {photo.name}
+        </p>
+      </div>
+    </button>
   );
 }

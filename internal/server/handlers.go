@@ -36,6 +36,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if uploadEnabled {
 		info["uploadRootId"] = cfg.UploadRootID
+		info["uploadParallel"] = cfg.UploadParallel
 	}
 	// Tells the host's own browser where to find Settings.
 	if onSharedPort(r) && isLoopbackRequest(r) {

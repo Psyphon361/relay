@@ -20,6 +20,8 @@ import type {
   TabId,
 } from './types.ts';
 import { DropView } from './components/DropView.tsx';
+import { rootNamer } from './lib/folders.ts';
+import { uploads } from './lib/uploads.ts';
 import { MoviesView } from './components/MoviesView.tsx';
 import { PhotosView } from './components/PhotosView.tsx';
 import { PinScreen } from './components/PinScreen.tsx';
@@ -246,6 +248,21 @@ export default function App() {
     }
   }, [isRefreshing, loadLibraryData, showToast, clearSession]);
 
+  // Uploads run whichever view is open, and unfinished ones start again here.
+  const nodeId = info?.nodeId;
+  const mayUpload = hasLibrary && info !== null && !info.readOnly && info.uploadEnabled;
+  const uploadParallel = info?.uploadParallel;
+  useEffect(() => {
+    if (mayUpload && nodeId) void uploads.start(nodeId, uploadParallel);
+  }, [mayUpload, nodeId, uploadParallel]);
+  useEffect(() => {
+    uploads.onIdle = (saved) => {
+      showToast('ok', saved === 1 ? '1 file uploaded' : `${saved} files uploaded`);
+      void refreshLibrary().then(() => loadLibraryData(false, true)).catch(() => { /* The next refresh picks them up. */ });
+    };
+    return () => { uploads.onIdle = undefined; };
+  }, [showToast, loadLibraryData]);
+
   const handleFileGone = useCallback(async () => {
     showToast('error', 'This file is no longer available');
     try {
@@ -282,6 +299,8 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     await logout();
+    // On a shared device, the next person must not find these files.
+    uploads.reset();
     clearSession();
   }, [clearSession]);
 
@@ -344,6 +363,9 @@ export default function App() {
       photoAlbums: library.photoAlbums.filter(matchesDevice).map(withNode),
     };
   }, [library, deviceFilter]);
+
+  const roots = info?.roots;
+  const rootName = useMemo(() => rootNamer(nodeId ?? '', roots ?? [], library?.photoAlbums ?? []), [nodeId, roots, library]);
 
   const allPlayableItems = useMemo<MediaItem[]>(() => {
     if (!filteredLibrary) return [];
@@ -493,6 +515,7 @@ export default function App() {
             {activeTab === 'movies' && (
               <MoviesView
                 movies={filteredLibrary.movies}
+                rootName={rootName}
                 other={filteredLibrary.other}
                 shows={filteredLibrary.shows}
                 showNodeName={showNodeName}
@@ -509,6 +532,7 @@ export default function App() {
             {activeTab === 'shows' && (
               <ShowsView
                 shows={filteredLibrary.shows}
+                rootName={rootName}
                 showNodeName={showNodeName}
                 onAddFolders={addFolders}
                 firstRun={firstRun}
@@ -524,6 +548,7 @@ export default function App() {
               <PhotosView
                 key={deviceFilter}
                 photos={filteredLibrary.photos}
+                rootName={rootName}
                 albums={filteredLibrary.photoAlbums}
                 showNodeName={showNodeName}
                 onAddFolders={addFolders}
@@ -538,10 +563,6 @@ export default function App() {
             {activeTab === 'drop' && !info.readOnly && info.uploadEnabled && (
               <DropView
                 targetFolder={info.roots?.find((root) => root.id === info.uploadRootId)?.name}
-                onUploadComplete={() => {
-                  showToast('ok', 'Upload complete — refreshing library');
-                  void handleRefresh();
-                }}
               />
             )}
           </div>

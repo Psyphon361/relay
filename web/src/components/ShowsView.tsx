@@ -1,14 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Download, FolderPlus, Play, Tv, X } from 'lucide-react';
+import { parentPath, type RootName } from '../lib/folders.ts';
 import { getProgressPercent } from '../lib/progress.ts';
 import { useScrollLock } from '../lib/scrollLock.ts';
 import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
 import { formatBytes, formatDuration, formatEpisodeCode, normalizeExt } from '../lib/utils.ts';
 import type { MediaItem, PlaybackProgress, Show } from '../types.ts';
+import { LayoutSwitch, useLayout } from './LayoutSwitch.tsx';
+import { MediaList, useSorted, type ListRow } from './MediaList.tsx';
 import { MediaThumb } from './MediaThumb.tsx';
 
+// Shows are already arranged by season, so they have no folder layout.
+const layouts = ['grid', 'list'] as const;
+
 interface ShowsViewProps {
+  rootName: RootName;
   showNodeName: boolean;
   shows: Show[];
   progressMap: Record<string, PlaybackProgress>;
@@ -21,6 +28,7 @@ interface ShowsViewProps {
 }
 
 export function ShowsView({
+  rootName,
   showNodeName,
   shows,
   progressMap,
@@ -31,6 +39,16 @@ export function ShowsView({
   onAddFolders,
   firstRun,
 }: ShowsViewProps) {
+  const [layout, setLayout] = useLayout('shows', layouts);
+  const rows = useMemo(() => shows.map((show): ListRow => {
+    const { title, year } = parseReleaseName(show.title);
+    return {
+      id: show.id, title: year ? `${title} (${year})` : title, fullName: show.title,
+      place: [showNodeName && show.nodeName, rootName(show), ...parentPath(show.relPath)].filter(Boolean).join('/'),
+      size: 0, time: NaN, episodes: show.episodeCount, thumbUrl: show.thumbUrl, kind: 'show',
+    };
+  }), [shows, rootName, showNodeName]);
+  const { sorted, order, setOrder } = useSorted(rows);
   const selectedShow = shows.find((s) => s.id === selectedShowId) ?? null;
   const drawerOpen = selectedShow !== null;
   useScrollLock(drawerOpen);
@@ -68,11 +86,12 @@ export function ShowsView({
 
   return (
     <div className="space-y-6">
-      <div className="flex items-baseline justify-between">
-        <h2 className="text-lg font-semibold tracking-tight text-zinc-100">Shows</h2>
-        <span className="font-mono text-xs text-zinc-500">
-          {shows.length} series
-        </span>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-baseline gap-2.5">
+          <h2 className="text-lg font-semibold tracking-tight text-zinc-100">Shows</h2>
+          <span className="font-mono text-xs text-zinc-500">{shows.length}</span>
+        </div>
+        {shows.length > 0 && <LayoutSwitch available={layouts} layout={layout} onChange={setLayout} />}
       </div>
 
       {shows.length === 0 ? (
@@ -94,6 +113,8 @@ export function ShowsView({
             </button>
           )}
         </div>
+      ) : layout === 'list' ? (
+        <MediaList rows={sorted} columns={['episodes']} order={order} onOrder={setOrder} onOpen={onSelectShow} />
       ) : (
         <div className="relay-card-grid">
           {shows.map((show) => {

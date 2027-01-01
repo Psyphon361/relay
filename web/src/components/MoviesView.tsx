@@ -1,12 +1,19 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ChevronRight, Download, File as FileIcon, Film, FolderPlus, Play, X } from 'lucide-react';
+import { buildFolders, parentPath, type RootName } from '../lib/folders.ts';
 import { getProgressPercent } from '../lib/progress.ts';
 import { episodeTitle, parseReleaseName } from '../lib/titles.ts';
 import { formatBytes, formatDuration, formatEpisodeCode, normalizeExt } from '../lib/utils.ts';
 import type { MediaItem, PlaybackProgress, Show } from '../types.ts';
+import { FolderView } from './FolderView.tsx';
+import { LayoutSwitch, useLayout } from './LayoutSwitch.tsx';
+import { MediaList, useSorted, type ListRow } from './MediaList.tsx';
 import { MediaThumb } from './MediaThumb.tsx';
 
+const layouts = ['grid', 'list', 'folders'] as const;
+
 interface MoviesViewProps {
+  rootName: RootName;
   showNodeName: boolean;
   movies: MediaItem[];
   other: MediaItem[];
@@ -21,6 +28,7 @@ interface MoviesViewProps {
 }
 
 export function MoviesView({
+  rootName,
   showNodeName,
   movies,
   other,
@@ -34,6 +42,19 @@ export function MoviesView({
   firstRun,
 }: MoviesViewProps) {
   const [showOther, setShowOther] = useState(false);
+  const [layout, setLayout] = useLayout('movies', layouts);
+  const folders = useMemo(() => buildFolders(movies, rootName, showNodeName), [movies, rootName, showNodeName]);
+  const rows = useMemo(() => movies.map((movie): ListRow => {
+    const { title, year } = parseReleaseName(movie.title);
+    return {
+      id: movie.id, title: year ? `${title} (${year})` : title, fullName: movie.name,
+      place: [showNodeName && movie.nodeName, rootName(movie), ...parentPath(movie.relPath)].filter(Boolean).join('/'),
+      size: movie.size, time: Date.parse(movie.modTime), episodes: 0, thumbUrl: movie.thumbUrl, kind: 'video',
+      progress: getProgressPercent(progressMap[movie.id]), file: movie,
+    };
+  }), [movies, rootName, showNodeName, progressMap]);
+  const { sorted, order, setOrder } = useSorted(rows);
+  const card = (movie: MediaItem) => ({ movie, pct: getProgressPercent(progressMap[movie.id]), showNodeName, onPlay, onDownload });
 
   const showByEpisode = new Map<string, Show>();
   for (const show of shows) {
@@ -148,11 +169,12 @@ export function MoviesView({
 
       {/* Movies Grid */}
       <section>
-        <div className="mb-4 flex items-baseline justify-between">
-          <h2 className="text-lg font-semibold tracking-tight text-zinc-100">Movies</h2>
-          <span className="font-mono text-xs text-zinc-500">
-            {movies.length} {movies.length === 1 ? 'item' : 'items'}
-          </span>
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2.5">
+            <h2 className="text-lg font-semibold tracking-tight text-zinc-100">Movies</h2>
+            <span className="font-mono text-xs text-zinc-500">{movies.length}</span>
+          </div>
+          {movies.length > 0 && <LayoutSwitch available={layouts} layout={layout} onChange={setLayout} />}
         </div>
 
         {movies.length === 0 ? (
@@ -174,77 +196,23 @@ export function MoviesView({
               </button>
             )}
           </div>
+        ) : layout === 'list' ? (
+          <MediaList
+            rows={sorted}
+            columns={['size', 'time']}
+            order={order}
+            onOrder={setOrder}
+            onOpen={(id) => {
+              const movie = movies.find((m) => m.id === id);
+              if (movie) onPlay(movie);
+            }}
+            onDownload={onDownload}
+          />
+        ) : layout === 'folders' ? (
+          <FolderView page="movies" folders={folders} columns={[2, 3, 4]} noun={['video', 'videos']} renderItem={(movie) => <MovieCard key={movie.id} {...card(movie)} />} />
         ) : (
           <div className="relay-card-grid">
-            {movies.map((movie) => {
-              const progress = progressMap[movie.id];
-              const pct = getProgressPercent(progress);
-              const { title, year, tags } = parseReleaseName(movie.title);
-              const meta = [year, tags[0],formatBytes(movie.size)].filter(Boolean);
-              return (
-                <article
-                  key={movie.id}
-                  className="hairline-card group relative flex min-w-0 flex-col overflow-hidden rounded-2xl"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onPlay(movie)}
-                    title={movie.name}
-                    className="flex flex-1 flex-col text-left"
-                  >
-                    <div className="relative w-full">
-                      <MediaThumb
-                        src={movie.thumbUrl}
-                        alt={movie.title}
-                        kind="video"
-                        imgClassName="group-hover:scale-[1.03]"
-                      />
-
-                      {/* Hover play overlay */}
-                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-                        <span className="flex h-12 w-12 items-center justify-center rounded-full border border-white/25 bg-black/55 text-white shadow-2xl backdrop-blur-md">
-                          <Play className="ml-0.5 h-5 w-5 fill-white" />
-                        </span>
-                      </div>
-
-                      {/* Progress bar if started */}
-                      {pct > 0 && (
-                        <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
-                          <div
-                            className="h-full bg-sky-400"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="w-full p-2.5 sm:p-3.5">
-                      <h3 className="line-clamp-2 text-[13px] leading-snug font-medium break-words text-zinc-100 transition-colors group-hover:text-white">
-                        {title}
-                      </h3>
-                      <p className="mt-1 text-[11px] text-zinc-500">{meta.join(' · ')}</p>
-                      {showNodeName && movie.nodeName && (
-                        <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{movie.nodeName}</span>
-                      )}
-                    </div>
-                  </button>
-
-                  <a
-                    href={movie.downloadUrl}
-                    download={movie.name}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onDownload(movie);
-                    }}
-                    title={`Download ${movie.name}`}
-                    aria-label={`Download ${movie.name}`}
-                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-black/55 text-zinc-200 backdrop-blur-md transition-colors hover:bg-black/80 hover:text-white"
-                  >
-                    <Download className="h-3.5 w-3.5" strokeWidth={1.8} />
-                  </a>
-                </article>
-              );
-            })}
+            {movies.map((movie) => <MovieCard key={movie.id} {...card(movie)} />)}
           </div>
         )}
       </section>
@@ -308,5 +276,80 @@ export function MoviesView({
         </section>
       )}
     </div>
+  );
+}
+
+interface MovieCardProps {
+  movie: MediaItem;
+  pct: number;
+  showNodeName: boolean;
+  onPlay: (item: MediaItem) => void;
+  onDownload: (item: MediaItem) => void;
+}
+
+function MovieCard({ movie, pct, showNodeName, onPlay, onDownload }: MovieCardProps) {
+  const { title, year, tags } = parseReleaseName(movie.title);
+  const meta = [year, tags[0],formatBytes(movie.size)].filter(Boolean);
+  return (
+    <article
+      className="hairline-card group relative flex min-w-0 flex-col overflow-hidden rounded-2xl"
+    >
+      <button
+        type="button"
+        onClick={() => onPlay(movie)}
+        title={movie.name}
+        className="flex flex-1 flex-col text-left"
+      >
+        <div className="relative w-full">
+          <MediaThumb
+            src={movie.thumbUrl}
+            alt={movie.title}
+            kind="video"
+            imgClassName="group-hover:scale-[1.03]"
+          />
+
+          {/* Hover play overlay */}
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+            <span className="flex h-12 w-12 items-center justify-center rounded-full border border-white/25 bg-black/55 text-white shadow-2xl backdrop-blur-md">
+              <Play className="ml-0.5 h-5 w-5 fill-white" />
+            </span>
+          </div>
+
+          {/* Progress bar if started */}
+          {pct > 0 && (
+            <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
+              <div
+                className="h-full bg-sky-400"
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="w-full p-2.5 sm:p-3.5">
+          <h3 className="line-clamp-2 text-[13px] leading-snug font-medium break-words text-zinc-100 transition-colors group-hover:text-white">
+            {title}
+          </h3>
+          <p className="mt-1 text-[11px] text-zinc-500">{meta.join(' · ')}</p>
+          {showNodeName && movie.nodeName && (
+            <span className="mt-1.5 inline-block max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">{movie.nodeName}</span>
+          )}
+        </div>
+      </button>
+
+      <a
+        href={movie.downloadUrl}
+        download={movie.name}
+        onClick={(e) => {
+          e.preventDefault();
+          onDownload(movie);
+        }}
+        title={`Download ${movie.name}`}
+        aria-label={`Download ${movie.name}`}
+        className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-black/55 text-zinc-200 backdrop-blur-md transition-colors hover:bg-black/80 hover:text-white"
+      >
+        <Download className="h-3.5 w-3.5" strokeWidth={1.8} />
+      </a>
+    </article>
   );
 }

@@ -236,6 +236,9 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
   const changeUploadRoot = (uploadRootId: string) => void mutate(async () => {
     setConfig(await updateAdminSettings({ uploadRootId }));
   }, 'Upload folder updated.');
+  const changeUploadParallel = (uploadParallel: number) => void mutate(async () => {
+    setConfig(await updateAdminSettings({ uploadParallel }));
+  }, 'Upload setting updated.');
   const saveGeneral = () => void mutate(async () => {
     const result = await updateAdminSettings({
       nodeName: nodeName.trim(),
@@ -348,6 +351,7 @@ export function SettingsModal({ info, initialTab = 'folders', onClose, onChanged
                 onAddFolder={addFolder}
                 onRemoveFolder={removeFolder}
                 onUploadRootChange={changeUploadRoot}
+                onUploadParallelChange={changeUploadParallel}
               />
             )}
             {config && tab === 'general' && !serverStopped && (

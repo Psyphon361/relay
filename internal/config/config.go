@@ -22,7 +22,15 @@ type Config struct {
 	CacheDir     string       `json:"cacheDir"`
 	Roots        []RootConfig `json:"roots"`
 	Peers        []PeerConfig `json:"peers"`
+	// UploadParallel is how many small files one device sends at the same time.
+	UploadParallel int `json:"uploadParallel"`
 }
+
+// Browsers open at most six connections to a host, and the page needs one.
+const (
+	DefaultUploadParallel = 3
+	MaxUploadParallel     = 5
+)
 
 type PeerConfig struct {
 	ID      string `json:"id"`
@@ -153,6 +161,11 @@ func initialize(cfg *Config) (bool, error) {
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 8080
+		changed = true
+	}
+	// Also repairs a value edited by hand.
+	if cfg.UploadParallel < 1 || cfg.UploadParallel > MaxUploadParallel {
+		cfg.UploadParallel = DefaultUploadParallel
 		changed = true
 	}
 	if cfg.CacheDir == "" {

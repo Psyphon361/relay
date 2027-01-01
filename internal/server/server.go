@@ -35,6 +35,9 @@ type InfoProvider struct {
 	MDNSURL string
 }
 
+// maxUploads leaves room for others while one device uses the most it may.
+const maxUploads = config.MaxUploadParallel + 3
+
 const DefaultMaxUploadBytes int64 = 20 * 1024 * 1024 * 1024
 
 type Server struct {
@@ -77,6 +80,10 @@ type Server struct {
 	sessions       map[string]time.Time
 	attempts       map[string][]time.Time
 	uploads        chan struct{}
+	uploadIdle     time.Duration // set before serving
+	uploadDirs     sync.Mutex    // held while upload folders are made or removed
+	uploadLog      uploadLog
+	uploadFailures uploadFailures
 	refreshMu      sync.Mutex
 	refreshCurrent *refreshRun
 	refreshPending bool
@@ -106,7 +113,7 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 	info.URLs = append([]string{}, info.URLs...)
 	s := &Server{cfg: cloneConfig(*cfg), roots: roots, indexer: indexer, info: info, thumbs: thumbs, zips: zips,
 		assets: assets, sessions: make(map[string]time.Time), attempts: make(map[string][]time.Time),
-		uploads: make(chan struct{}, 4), MaxUploadBytes: DefaultMaxUploadBytes,
+		uploads: make(chan struct{}, maxUploads), uploadIdle: time.Minute, MaxUploadBytes: DefaultMaxUploadBytes,
 		rescanAfter: 10 * time.Second, rescanWait: time.Second,
 		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
 		peerTokens: make(map[string]string), peerNames: make(map[string]string), peerCerts: make(map[string]string),
@@ -256,6 +263,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		method, handler, public = http.MethodGet, s.handlePeerLibrary, true
 	case "/api/v1/upload":
 		method, handler = http.MethodPost, s.handleUpload
+	case "/api/v1/upload/result":
+		method, handler = http.MethodGet, s.handleUploadResult
+	case "/api/v1/upload/check":
+		method, handler = http.MethodPost, s.handleUploadCheck
 	default:
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/api/v1/stream/"):

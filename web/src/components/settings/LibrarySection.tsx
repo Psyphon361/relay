@@ -16,9 +16,10 @@ interface LibrarySectionProps {
   onAddFolder: (path: string) => void;
   onRemoveFolder: (id: string) => void;
   onUploadRootChange: (id: string) => void;
+  onUploadParallelChange: (count: number) => void;
 }
 
-export function LibrarySection({ config, busy, listing, fsLoading, fsError, manualPath, onManualPathChange, onBrowse, onAddFolder, onRemoveFolder, onUploadRootChange }: LibrarySectionProps) {
+export function LibrarySection({ config, busy, listing, fsLoading, fsError, manualPath, onManualPathChange, onBrowse, onAddFolder, onRemoveFolder, onUploadRootChange, onUploadParallelChange }: LibrarySectionProps) {
   const [confirmRemove, setConfirmRemove] = useState('');
   const crumbsRef = useRef<HTMLDivElement>(null);
   const roots = config.roots ?? [];
@@ -83,6 +84,13 @@ export function LibrarySection({ config, busy, listing, fsLoading, fsError, manu
             <option value="">Uploads disabled</option>
             {roots.map(root => <option key={root.id} value={root.id}>{root.name}</option>)}
           </select>
+        </label>
+        <label className="block space-y-1.5 text-xs text-zinc-400">
+          <span>Files uploaded at the same time</span>
+          <select className={field} value={config.uploadParallel} disabled={busy || !config.uploadRootId} onChange={event => onUploadParallelChange(Number(event.target.value))}>
+            {[1, 2, 3, 4, 5].map(count => <option key={count} value={count}>{count === 3 ? '3 (default)' : count}</option>)}
+          </select>
+          <span className="block text-[11px] text-zinc-500">For each device. Files over 50 MB are sent one at a time.</span>
         </label>
       </section>
 

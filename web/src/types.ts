@@ -19,6 +19,8 @@ export interface InfoResponse {
   uploadEnabled: boolean;
   /** Omitted when uploads are disabled. */
   uploadRootId?: string;
+  /** How many small files to send at once. */
+  uploadParallel?: number;
   roots: RootInfo[];
   isLocalHost?: boolean;
   /** Set when Settings is on another port, which only this computer can reach. */
@@ -132,6 +134,7 @@ export interface AdminConfig {
   readOnly: boolean;
   hasPin: boolean;
   uploadRootId: string;
+  uploadParallel: number;
   roots: AdminRoot[];
   peers: PeerSummary[];
 }
@@ -140,6 +143,7 @@ export interface AdminSettings {
   nodeName?: string;
   readOnly?: boolean;
   uploadRootId?: string;
+  uploadParallel?: number;
   pin?: string;
   clearPin?: boolean;
 }

@@ -7,6 +7,7 @@ import type {
   LibraryResponse,
   PairCodeResponse,
   UploadResponse,
+  UploadResultFile,
 } from '../types.ts';
 
 export class ApiError extends Error {
@@ -152,92 +153,72 @@ export function unpairPeer(id: string): Promise<AdminPeersResponse> {
   return adminRequest(`peers/${encodeURIComponent(id)}`, 'DELETE');
 }
 
-export interface UploadProgressInfo {
-  loaded: number;
-  total: number;
-  percent: number;
-  bytesPerSec: number;
+/** Asks which of these files the host already has; '' for those it does not. */
+export async function checkUploads(subdir: string, files: { name: string; size: number; modified: number }[]): Promise<string[]> {
+  const res = await fetch('/api/v1/upload/check', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ subdir, files: files.map(({ name, size, modified }) => ({ name, size, modified })) }),
+    // Long enough for a disk that has to wake up first.
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw await parseError(res);
+  return ((await res.json()) as { saved: string[] }).saved;
 }
 
-export interface UploadHandle {
-  promise: Promise<UploadResponse>;
-  abort: () => void;
+/** Why the host refused an upload whose connection broke; '' if it did not. */
+export async function uploadRefusal(attempt: string): Promise<string> {
+  const res = await fetch(`/api/v1/upload/result?attempt=${encodeURIComponent(attempt)}`, { credentials: 'same-origin' });
+  if (!res.ok) throw await parseError(res);
+  return ((await res.json()) as { error: string }).error;
 }
 
-export function uploadFiles(
-  files: File[],
-  subdir: string,
-  onProgress: (info: UploadProgressInfo) => void,
-): UploadHandle {
+/** Whether the host answers at all, within a few seconds. */
+export async function hostReachable(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    return (await fetch('/api/v1/info', { cache: 'no-store', signal: controller.signal })).ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function uploadFile(
+  file: Blob,
+  { name, modified, subdir }: { name: string; modified: number; subdir: string },
+  attempt: string,
+  onProgress: (loaded: number) => void,
+  onSent: () => void,
+): { promise: Promise<UploadResultFile>; abort: () => void } {
   const xhr = new XMLHttpRequest();
   const formData = new FormData();
-  const trimmedSubdir = subdir.trim();
-  if (trimmedSubdir) {
-    formData.append('subdir', trimmedSubdir);
-  }
-  for (const file of files) {
-    formData.append('file', file, file.name);
-  }
+  if (subdir) formData.append('subdir', subdir);
+  formData.append('file', file, name);
 
-  let lastTime = Date.now();
-  let lastLoaded = 0;
-  let smoothedSpeed = 0;
-
-  const promise = new Promise<UploadResponse>((resolve, reject) => {
-    xhr.open('POST', '/api/v1/upload', true);
+  const promise = new Promise<UploadResultFile>((resolve, reject) => {
+    xhr.open('POST', `/api/v1/upload?modified=${modified}&attempt=${encodeURIComponent(attempt)}`, true);
     xhr.withCredentials = true;
-
-    xhr.upload.onprogress = (event) => {
-      if (!event.lengthComputable) return;
-      const now = Date.now();
-      const elapsedSec = (now - lastTime) / 1000;
-      if (elapsedSec >= 0.15 || event.loaded === event.total) {
-        const delta = event.loaded - lastLoaded;
-        const instantSpeed = elapsedSec > 0 ? delta / elapsedSec : 0;
-        smoothedSpeed = smoothedSpeed === 0 ? instantSpeed : smoothedSpeed * 0.65 + instantSpeed * 0.35;
-        lastTime = now;
-        lastLoaded = event.loaded;
-      }
-      onProgress({
-        loaded: event.loaded,
-        total: event.total,
-        percent: event.total > 0 ? Math.min(100, (event.loaded / event.total) * 100) : 0,
-        bytesPerSec: smoothedSpeed,
-      });
-    };
-
+    xhr.upload.onprogress = (event) => onProgress(event.loaded);
+    // The host still has to finish writing the file.
+    xhr.upload.onload = onSent;
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          resolve(JSON.parse(xhr.responseText) as UploadResponse);
-        } catch {
-          reject(new ApiError(xhr.status, 'Invalid server response'));
-        }
-        return;
-      }
-      let code: string | undefined;
+      let body: Partial<UploadResponse> & { error?: string } = {};
       try {
-        const parsed = JSON.parse(xhr.responseText) as { error?: string };
-        code = parsed.error;
+        body = JSON.parse(xhr.responseText) as typeof body;
       } catch {
-        // Ignore parse error
+        // Reported below.
       }
-      reject(new ApiError(xhr.status, code || `Upload failed (${xhr.status})`, code));
+      const saved = body.uploaded?.[0];
+      if (xhr.status >= 200 && xhr.status < 300 && saved) resolve(saved);
+      else reject(new ApiError(xhr.status, body.error ?? `Upload failed (${xhr.status})`, body.error));
     };
-
-    xhr.onerror = () => {
-      reject(new ApiError(0, 'Network error during upload', 'network_error'));
-    };
-
-    xhr.onabort = () => {
-      reject(new ApiError(0, 'Upload cancelled', 'aborted'));
-    };
-
+    xhr.onerror = () => reject(new ApiError(0, 'Network error during upload', 'network_error'));
+    xhr.onabort = () => reject(new ApiError(0, 'Upload stopped', 'aborted'));
     xhr.send(formData);
   });
-
-  return {
-    promise,
-    abort: () => xhr.abort(),
-  };
+  return { promise, abort: () => xhr.abort() };
 }
