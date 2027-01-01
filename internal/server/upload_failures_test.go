@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -354,5 +355,42 @@ func TestRefusedUploadIsExplained(t *testing.T) {
 	}
 	if refusal("one") != "" || refusal("0") != "disk_full" || len(s.uploadFailures.codes) != maxUploadFailures {
 		t.Fatalf("%d refusals kept", len(s.uploadFailures.codes))
+	}
+}
+
+func TestFailedUploadKeepsFolderOthersUse(t *testing.T) {
+	s, dir := newTestServer(t, "", false)
+	body := func(folder, name, end string) *strings.Reader {
+		return strings.NewReader("--B\r\nContent-Disposition: form-data; name=\"subdir\"\r\n\r\n" + folder +
+			"\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + name + "\"\r\n\r\nx" + end)
+	}
+	const contentType = "multipart/form-data; boundary=B"
+	// Each broken upload may have made the folder when it breaks off, just as the
+	// next one is about to use it.
+	for round := range 100 {
+		folder := fmt.Sprintf("Trip %d/a/b/c/d/e/f/g", round)
+		start := make(chan struct{})
+		var wait sync.WaitGroup
+		for i := range 8 {
+			wait.Go(func() {
+				<-start
+				if i%2 == 0 {
+					performUpload(s, body(folder, "broken.jpg", ""), contentType)
+				} else if w := performUpload(s, body(folder, fmt.Sprintf("%d.jpg", i), "\r\n--B--\r\n"), contentType); w.Code != 201 {
+					t.Errorf("round %d: %d %s", round, w.Code, w.Body)
+				}
+			})
+		}
+		close(start)
+		wait.Wait()
+		entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(folder)))
+		if err != nil || len(entries) != 4 {
+			t.Fatalf("round %d: %v %v", round, entries, err)
+		}
+	}
+	// A folder that nobody else uses still goes away.
+	performUpload(s, body("Gone/Deeper", "broken.jpg", ""), contentType)
+	if _, err := os.Stat(filepath.Join(dir, "Gone")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("empty folder left: %v", err)
 	}
 }

@@ -66,6 +66,7 @@ type Server struct {
 	attempts       map[string][]time.Time
 	uploads        chan struct{}
 	uploadIdle     time.Duration // set before serving
+	uploadDirs     sync.Mutex    // held while upload folders are made or removed
 	uploadLog      uploadLog
 	uploadFailures uploadFailures
 	refreshMu      sync.Mutex

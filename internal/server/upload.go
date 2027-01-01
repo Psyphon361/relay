@@ -363,8 +363,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	var canonical string
 	var staged []stagedUpload
 	var created []createdDir
+	var marker string
+	removeMarker := func() {
+		if marker != "" {
+			_ = target.Remove(marker)
+			marker = ""
+		}
+	}
 	uploaded := []uploadedFile{}
 	defer func() {
+		removeMarker()
 		for _, item := range staged {
 			if item.stage != "" {
 				_ = item.root.Remove(item.stage)
@@ -373,8 +381,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		if target != nil && target != root {
 			_ = target.Close()
 		}
-		if len(uploaded) == 0 {
+		if len(uploaded) == 0 && len(created) > 0 {
+			s.uploadDirs.Lock()
 			removeUploadDirs(root, created)
+			s.uploadDirs.Unlock()
 		}
 	}()
 	checkSubdir := func() bool {
@@ -387,10 +397,22 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	// Folders are made only once there is a valid file to put in them.
 	openTarget := func() bool {
+		// Another upload that made the same folder may fail and remove it if it is
+		// empty. An empty stage file keeps it until there is a real one.
+		s.uploadDirs.Lock()
+		defer s.uploadDirs.Unlock()
 		made, err := makeUploadDirs(root, canonical)
 		created = append(created, made...)
 		if err == nil {
 			target, err = openUploadTarget(root, canonical)
+		}
+		if err == nil && canonical != "" {
+			name := newStageName()
+			var file *os.File
+			if file, err = target.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644); err == nil {
+				marker = name
+				err = file.Close()
+			}
 		}
 		if errors.Is(err, os.ErrInvalid) {
 			apiError(w, http.StatusBadRequest, "invalid_path")
@@ -459,6 +481,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		staged = append(staged, item)
+		if stageRoot == target {
+			removeMarker()
+		}
 		size, copyErr := io.Copy(file, contextReader{r.Context(), part})
 		var syncErr error
 		if copyErr == nil {
