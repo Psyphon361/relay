@@ -19,8 +19,7 @@ import (
 const movedAddress = "192.168.1.77:9090"
 
 func announcement(address string) network.Announcement {
-	parsed := netip.MustParseAddrPort(address)
-	return network.Announcement{ID: "sharer", Sender: parsed.Addr(), Addrs: []netip.AddrPort{parsed}}
+	return network.Announcement{ID: "sharer", Addr: netip.MustParseAddrPort(address)}
 }
 
 func announcing(addresses ...string) func(context.Context) []network.Announcement {

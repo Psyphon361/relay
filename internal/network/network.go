@@ -18,6 +18,7 @@ import (
 type lanInterface struct {
 	iface net.Interface
 	ips   []netip.Addr
+	nets  []netip.Prefix // the subnets that are directly reachable
 }
 
 func isLANInterface(iface net.Interface) bool {
@@ -46,6 +47,7 @@ func collectLANInterfaces(ifaces []net.Interface, addrs func(net.Interface) ([]n
 			continue
 		}
 		var ips []netip.Addr
+		var nets []netip.Prefix
 		for _, address := range addresses {
 			var ip net.IP
 			switch address := address.(type) {
@@ -59,9 +61,12 @@ func collectLANInterfaces(ifaces []net.Interface, addrs func(net.Interface) ([]n
 			}
 			addr, _ := netip.AddrFromSlice(ip.To4())
 			ips = append(ips, addr)
+			if subnet, err := netip.ParsePrefix(address.String()); err == nil {
+				nets = append(nets, subnet)
+			}
 		}
 		if len(ips) != 0 {
-			found = append(found, lanInterface{iface: iface, ips: ips})
+			found = append(found, lanInterface{iface: iface, ips: ips, nets: nets})
 		}
 	}
 	if len(found) == 0 && len(addressErrors) != 0 {

@@ -30,11 +30,11 @@ func relayReply(t *testing.T, name, id string, port int, ips ...string) []byte {
 
 func TestParseAnnouncement(t *testing.T) {
 	sender := netip.MustParseAddr("192.168.1.50")
+	nets := []netip.Prefix{netip.MustParsePrefix("10.8.0.2/24"), netip.MustParsePrefix("192.168.1.2/24")}
 	// Two devices with the same name stay apart.
 	for _, id := range []string{"real", "impostor"} {
-		a, ok := parseAnnouncement(relayReply(t, "Living Room (TV)", id, 8090, "192.168.1.50", "10.0.0.5"), sender)
-		if !ok || a.ID != id || a.Sender != sender || len(a.Addrs) != 2 ||
-			a.Addrs[0] != netip.MustParseAddrPort("192.168.1.50:8090") || a.Addrs[1] != netip.MustParseAddrPort("10.0.0.5:8090") {
+		a, ok := parseAnnouncement(relayReply(t, "Living Room (TV)", id, 8090, "10.0.0.5", "192.168.1.50"), sender, nets)
+		if !ok || a.ID != id || a.Addr != netip.MustParseAddrPort("192.168.1.50:8090") {
 			t.Fatalf("announcement: %+v %t", a, ok)
 		}
 	}
@@ -71,8 +71,24 @@ func TestParseAnnouncement(t *testing.T) {
 		"no address": without(dns.TypeA),
 		"no ID":      relayReply(t, "TV", " ", 8090, "192.168.1.50"),
 	} {
-		if a, ok := parseAnnouncement(packet, sender); ok {
+		if a, ok := parseAnnouncement(packet, sender, nets); ok {
 			t.Errorf("%s accepted: %+v", name, a)
 		}
+	}
+
+	// Nobody can point this host at another device or another network.
+	for name, test := range map[string]struct{ sender, address string }{
+		"another device":             {"192.168.1.66", "192.168.1.50"},
+		"another network":            {"192.168.1.66", "10.20.0.5"},
+		"another connected network":  {"192.168.1.66", "10.8.0.5"},
+		"sender outside the subnet":  {"192.168.2.50", "192.168.2.50"},
+		"sender in a remote network": {"10.20.0.5", "10.20.0.5"},
+	} {
+		if a, ok := parseAnnouncement(relayReply(t, "TV", "real", 8090, test.address), netip.MustParseAddr(test.sender), nets); ok {
+			t.Errorf("%s accepted: %+v", name, a)
+		}
+	}
+	if a, ok := parseAnnouncement(good, sender, nil); ok {
+		t.Errorf("reply accepted on an interface without a subnet: %+v", a)
 	}
 }

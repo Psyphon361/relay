@@ -109,7 +109,7 @@ The library merges media from the local computer and paired devices, with host b
 
 You pair once. If a paired device gets a new IP address or port, Relay finds it on the network, checks that it is the same device, saves the new address and reconnects. This usually takes a few seconds, and up to five minutes for a device that has been away for a while. Refresh the library to search immediately.
 
-If Relay cannot find the device, use **Change address** in **Settings → Devices**. No pairing code is needed.
+If Relay cannot find the device, use **Change address** in **Settings → Devices**. No pairing code is needed. Relay only looks on the networks the computer is directly connected to, so a device on another subnet or across a VPN always needs this.
 
 Automatic recovery does not work when:
 

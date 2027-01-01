@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,11 +23,11 @@ const (
 var mdnsGroup = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
 
 // Announcement is one mDNS reply from a Relay. Replies are never merged: anyone
-// can claim any name or ID, so a false reply must not hide a real one.
+// can claim any name or ID, so a false reply must not hide a real one. Addr is
+// always where the reply came from, on the subnet it arrived on.
 type Announcement struct {
-	ID     string
-	Sender netip.Addr
-	Addrs  []netip.AddrPort
+	ID   string
+	Addr netip.AddrPort
 }
 
 // BrowseRelays asks for Relays once on each LAN interface and returns every
@@ -90,35 +91,38 @@ func browseInterface(ctx context.Context, iface lanInterface, report func(Announ
 			failures++
 			continue
 		}
-		if a, ok := parseAnnouncement(buffer[:n], sender.Addr().Unmap()); ok && !report(a) {
+		if a, ok := parseAnnouncement(buffer[:n], sender.Addr().Unmap(), iface.nets); ok && !report(a) {
 			return
 		}
 	}
 }
 
 // parseAnnouncement reads one packet on its own. A Relay puts everything needed
-// into a single reply.
-func parseAnnouncement(packet []byte, sender netip.Addr) (Announcement, bool) {
+// into a single reply. A device can only announce its own address: otherwise it
+// could make this host connect anywhere, such as into a VPN.
+func parseAnnouncement(packet []byte, sender netip.Addr, nets []netip.Prefix) (Announcement, bool) {
+	if !slices.ContainsFunc(nets, func(subnet netip.Prefix) bool { return subnet.Contains(sender) }) {
+		return Announcement{}, false
+	}
 	var msg dns.Msg
 	if err := msg.Unpack(packet); err != nil || !msg.Response {
 		return Announcement{}, false
 	}
 	records := append(msg.Answer, msg.Extra...)
-	a := Announcement{Sender: sender}
-	var instance string
+	var id, instance string
 	for _, record := range records {
 		txt, ok := record.(*dns.TXT)
 		if !ok || !strings.HasSuffix(strings.ToLower(txt.Hdr.Name), "."+relayService) {
 			continue
 		}
 		for _, field := range txt.Txt {
-			if id, ok := strings.CutPrefix(field, "id="); ok && strings.TrimSpace(id) != "" {
-				a.ID, instance = id, txt.Hdr.Name
+			if value, ok := strings.CutPrefix(field, "id="); ok && strings.TrimSpace(value) != "" {
+				id, instance = value, txt.Hdr.Name
 			}
 		}
 		break
 	}
-	if a.ID == "" {
+	if id == "" {
 		return Announcement{}, false
 	}
 	var service *dns.SRV
@@ -136,9 +140,9 @@ func parseAnnouncement(packet []byte, sender netip.Addr) (Announcement, bool) {
 		if !ok || !strings.EqualFold(address.Hdr.Name, service.Target) {
 			continue
 		}
-		if ip, ok := netip.AddrFromSlice(address.A.To4()); ok {
-			a.Addrs = append(a.Addrs, netip.AddrPortFrom(ip, service.Port))
+		if ip, ok := netip.AddrFromSlice(address.A.To4()); ok && ip == sender {
+			return Announcement{ID: id, Addr: netip.AddrPortFrom(ip, service.Port)}, true
 		}
 	}
-	return a, len(a.Addrs) != 0
+	return Announcement{}, false
 }
