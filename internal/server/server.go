@@ -18,6 +18,7 @@ import (
 	"relay/internal/config"
 	"relay/internal/federation"
 	"relay/internal/library"
+	"relay/internal/network"
 	"relay/web"
 )
 
@@ -43,19 +44,33 @@ type Server struct {
 	cfg        config.Config
 	cfgMu      sync.RWMutex
 	mutationMu sync.Mutex
-	// ConfigPath, PeerClient and OnShutdown may be set before serving requests.
-	ConfigPath     string
-	PeerClient     *http.Client
-	OnShutdown     func()
+	// ConfigPath, PeerClient, OnShutdown, SettingsPort and Discover may be set before serving requests.
+	ConfigPath   string
+	PeerClient   *http.Client
+	OnShutdown   func()
+	SettingsPort int // where SettingsHandler is served
+	// Discover finds Relays on the network. Peers are not recovered without it.
+	Discover       func(ctx context.Context) []network.Announcement
+	identity       *federation.Identity // set by LoadIdentity before serving
 	pairing        federation.PairingManager
 	peerTokens     map[string]string
 	peerTokensPath string
 	peerNames      map[string]string
+	peerCerts      map[string]string // certificate hash each granted device must use
 	peerOnline     map[string]bool
 	peerProbing    map[string]bool
+	peerProblem    map[string]string
+	peerRecovering map[string]bool
+	recovery       map[string]recoveryBackoff
+	unknownPeerKey [32]byte // keys fake proofs, so callers cannot test for paired IDs
+	background     context.Context
+	stopBackground context.CancelFunc
+	backgroundMu   sync.Mutex // guards closed and probes.Add; held on its own
+	closed         bool
 	probes         sync.WaitGroup
 	roots          *config.RootManager
 	indexer        *library.Indexer
+	infoMu         sync.RWMutex // guards info; held on its own
 	info           InfoProvider
 	thumbs         ThumbProvider
 	zips           ZipStreamer
@@ -101,10 +116,47 @@ func New(cfg *config.Config, roots *config.RootManager, indexer *library.Indexer
 		uploads: make(chan struct{}, maxUploads), uploadIdle: time.Minute, MaxUploadBytes: DefaultMaxUploadBytes,
 		rescanAfter: 10 * time.Second, rescanWait: time.Second,
 		PeerClient: federation.NewPeerHTTPClient(2500*time.Millisecond, false),
-		peerTokens: make(map[string]string), peerNames: make(map[string]string),
-		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool)}
+		peerTokens: make(map[string]string), peerNames: make(map[string]string), peerCerts: make(map[string]string),
+		peerOnline: make(map[string]bool), peerProbing: make(map[string]bool), peerProblem: make(map[string]string),
+		peerRecovering: make(map[string]bool), recovery: make(map[string]recoveryBackoff)}
+	s.background, s.stopBackground = context.WithCancel(context.Background())
 	rand.Read(s.secret[:])
+	rand.Read(s.unknownPeerKey[:])
 	return s
+}
+
+// SetInfo replaces the advertised addresses after the network changes.
+func (s *Server) SetInfo(info InfoProvider) {
+	info.URLs = append([]string{}, info.URLs...)
+	s.infoMu.Lock()
+	defer s.infoMu.Unlock()
+	s.info = info
+}
+
+func (s *Server) infoSnapshot() InfoProvider {
+	s.infoMu.RLock()
+	defer s.infoMu.RUnlock()
+	return s.info
+}
+
+// goBackground runs work that outlives a request, unless the server is closed.
+func (s *Server) goBackground(work func(ctx context.Context)) bool {
+	s.backgroundMu.Lock()
+	defer s.backgroundMu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.probes.Go(func() { work(s.background) })
+	return true
+}
+
+// Close cancels background peer work and waits for it to finish.
+func (s *Server) Close() {
+	s.backgroundMu.Lock()
+	s.closed = true
+	s.backgroundMu.Unlock()
+	s.stopBackground()
+	s.probes.Wait()
 }
 
 func cloneConfig(cfg config.Config) config.Config {
@@ -119,7 +171,40 @@ func (s *Server) configSnapshot() config.Config {
 	return s.cfg
 }
 
-func (s *Server) Handler() http.Handler { return s }
+// sharedPort marks requests that arrived on the port open to the network.
+type sharedPort struct{}
+
+func onSharedPort(r *http.Request) bool { return r.Context().Value(sharedPort{}) != nil }
+
+// Handler serves both protocols on the shared port. TLS exists only for paired
+// devices; browsers and media links use plain HTTP. Settings is served only by
+// SettingsHandler, on its own port.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && !strings.HasPrefix(r.URL.Path, "/api/v1/peer/") {
+			apiError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		s.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sharedPort{}, true)))
+	})
+}
+
+// SettingsHandler serves Settings and nothing else from the API. Its listener
+// must accept connections from this computer only.
+func (s *Server) SettingsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Another website must not show Settings inside itself and steer clicks to it.
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		switch path := r.URL.Path; {
+		case !strings.HasPrefix(path, "/api/"), strings.HasPrefix(path, "/api/v1/admin/"),
+			path == "/api/v1/info", path == "/api/v1/auth", path == "/api/v1/auth/logout":
+			s.ServeHTTP(w, r)
+		default:
+			apiError(w, http.StatusNotFound, "not_found")
+		}
+	})
+}
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -133,7 +218,7 @@ func apiError(w http.ResponseWriter, status int, code string) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	admin := strings.HasPrefix(r.URL.Path, "/api/v1/admin/") || r.URL.Path == "/api/v1/admin"
-	if admin && !isLoopbackRequest(r) {
+	if admin && (onSharedPort(r) || !isLoopbackRequest(r)) {
 		apiError(w, http.StatusForbidden, "forbidden")
 		return
 	}
@@ -170,6 +255,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		method, handler = http.MethodGet, s.handleBrowse
 	case "/api/v1/zip":
 		method, handler, public = http.MethodGet, s.handleZip, true
+	case "/api/v1/peer/hello":
+		method, handler, public = http.MethodPost, s.handlePeerHello, true
 	case "/api/v1/peer/pair":
 		method, handler, public = http.MethodPost, s.handlePeerPair, true
 	case "/api/v1/peer/library":
@@ -216,7 +303,8 @@ func (s *Server) allowedHost(host string) bool {
 	if net.ParseIP(name) != nil || name == "localhost" || name == strings.TrimSuffix(strings.ToLower(s.configSnapshot().Hostname), ".") {
 		return true
 	}
-	for _, advertised := range append(append([]string{}, s.info.URLs...), s.info.MDNSURL) {
+	info := s.infoSnapshot()
+	for _, advertised := range append(append([]string{}, info.URLs...), info.MDNSURL) {
 		u, err := url.Parse(advertised)
 		if err == nil && name == strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") {
 			return true

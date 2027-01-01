@@ -30,7 +30,7 @@ The library shown here is made-up demo content.
 
 ## Quick start
 
-Double-click the downloaded executable (`relay-windows-amd64.exe` on Windows or `relay-darwin-arm64` on macOS). On macOS you can also use the app bundle built by `scripts/package-macos-app.sh` (see [Build from source](#build-from-source)). Relay opens your browser at `http://localhost:8080` by default. On first run, select **Add media folders**, then use the visual folder picker in Settings to choose the folders you want to share. Configuration is saved for future launches. Settings and filesystem browsing are available only through the host's local loopback address.
+Double-click the downloaded executable (`relay-windows-amd64.exe` on Windows or `relay-darwin-arm64` on macOS). On macOS you can also use the app bundle built by `scripts/package-macos-app.sh` (see [Build from source](#build-from-source)). Relay opens your browser at `http://localhost:8080` by default. On first run, select **Add media folders**, then use the visual folder picker in Settings to choose the folders you want to share. Configuration is saved for future launches. Settings and filesystem browsing are available only on the host itself, on a separate port.
 
 If Windows Defender Firewall prompts you, allow Relay on private networks.
 
@@ -63,7 +63,7 @@ chmod +x relay-darwin-arm64
 
 ## Settings
 
-Open Settings from the web interface on the host's own browser (`http://localhost:8080`). Settings is not available from other devices.
+Open Settings from the web interface on the host's own browser (`http://localhost:8080`). Settings has its own port, `http://localhost:18080` by default, which accepts connections only from the host itself. The port is 10000 above Relay's port. If it is taken, Relay uses a free one, and the Settings button always opens the right one. Do not forward this port.
 
 - **Library**: add and remove shared folders with the folder browser, or enter a path. Choose the upload folder that receives Drop files, or disable uploads. Set how many files each device uploads at the same time (3 by default, 5 at most).
 - **General**: change the host name, toggle read-only mode, set or clear the access PIN, copy the connection addresses for other devices, and stop the server (**Stop Relay Server**).
@@ -121,11 +121,37 @@ Place `.srt` or `.vtt` subtitle files beside their matching videos (for example,
 
 ## Federate Mac and Windows libraries
 
-Run Relay on both computers connected to the same Wi-Fi and open **Settings → Devices** on each host's localhost page. Pairing is one-way: the host that shows the code shares its files with the host that types it. Generate a six-digit pairing code on the host whose library you want to share. On the other host, select the automatically discovered device (or enter its LAN URL), then enter the code within five minutes.
+Run Relay on both computers connected to the same Wi-Fi and open **Settings → Devices** on each host's localhost page. Pairing is one-way: the host that shows the code shares its files with the host that types it. Generate a 10-digit pairing code on the host whose library you want to share. On the other host, select the automatically discovered device (or enter its LAN URL), then enter the code within five minutes.
 
 The library merges media from the local computer and paired devices, with host badges and a device filter. Playback streams directly from the host storing the file over your LAN. To share in both directions, pair again in the opposite direction.
 
 **Devices** lists the paired devices in both directions. Removing a device revokes its access to this host's files and removes this host's connection to it.
+
+### When a device's address changes
+
+You pair once. If a paired device gets a new IP address or port, Relay finds it on the network, checks that it is the same device, saves the new address and reconnects. This usually takes a few seconds, and up to five minutes for a device that has been away for a while. Refresh the library to search immediately.
+
+If Relay cannot find the device, use **Change address** in **Settings → Devices**. No pairing code is needed. Relay only looks on the networks the computer is directly connected to, so a device on another subnet or across a VPN always needs this.
+
+Automatic recovery does not work when:
+
+- mDNS is blocked, or either host runs with `--no-mdns`.
+- The Wi-Fi network isolates its clients from each other, as many guest networks do.
+- Relay runs in Docker with its default networking, or behind another forwarder. A forwarder's address works only if you enter it yourself.
+
+A device that floods the network with false mDNS replies can delay recovery, but cannot take a paired device's place. A video that is playing when the address changes stops; open it again after the device reconnects.
+
+### Upgrading paired hosts
+
+Earlier versions sent the pairing token unencrypted. Paired hosts now recognize each other by certificate and send the token only over TLS.
+
+1. Upgrade the hosts that share files first, then the hosts that view them. An upgraded viewer does not connect to a sharer that still runs an older version, and **Devices** says which device to update.
+2. Pair the hosts again. Existing pairings keep working without this, but the first contact after upgrading trusts the old token, which someone on your network could have captured.
+
+You also need to pair again after:
+
+- Going back to an older version on either host.
+- Deleting Relay's configuration folder, which also holds the host's certificate (`relay.identity.pem`). Keep that file private, and include it when you back up or move the configuration.
 
 ## Options
 
@@ -140,12 +166,14 @@ The library merges media from the local computer and paired devices, with host b
 | `--hostname <name>` | mDNS hostname (default `relay`). |
 | `--config <path>` | Configuration JSON file (default `relay/relay.json` in your user configuration directory). |
 | `--cache-dir <path>` | Thumbnail cache (default `relay/cache` in your user cache directory). |
-| `--no-mdns` | Disable mDNS advertisement for this run. |
+| `--no-mdns` | Disable mDNS advertisement and automatic recovery of paired devices for this run. |
 | `--no-open` | Skip automatically opening the local browser. |
 
 Configuration is saved between runs. Supplying `--dir` replaces the configured share list. Keep the configuration file and thumbnail cache outside shared folders.
 
-Relay serves plain HTTP on your LAN. Use it on trusted home networks with devices you trust, and avoid forwarding its port to the internet. The optional PIN restricts access but HTTP traffic is unencrypted.
+Relay serves browsers and media over plain HTTP on your LAN. Use it on trusted home networks with devices you trust, and avoid forwarding its port to the internet. The optional PIN restricts access but HTTP traffic is unencrypted. Only pairing and library requests between paired hosts use TLS, on the same port.
+
+Reverse proxies in front of Relay are not supported.
 
 ## Known issues
 

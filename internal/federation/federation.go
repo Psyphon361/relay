@@ -2,12 +2,10 @@
 package federation
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,6 +110,19 @@ func ValidatePeerBaseURL(baseURL string) (*url.URL, error) {
 	}
 	u.Path, u.RawPath = "", ""
 	return u, nil
+}
+
+// NormalizePeerAddress checks an address typed by the user. Relay does not serve
+// media over TLS, so an https address would pair but never play anything.
+func NormalizePeerAddress(address string) (string, error) {
+	u, err := ValidatePeerBaseURL(address)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "http" {
+		return "", errors.New("peer address must start with http://")
+	}
+	return u.String(), nil
 }
 
 func allowedPeerIP(ip netip.Addr, allowLoopback bool) bool {
@@ -293,59 +304,94 @@ func PinPeerURL(baseURL, rawPath string) (string, error) {
 	return u.String(), nil
 }
 
-// PairWithPeer exchanges a pairing code for the peer's bearer token.
-func PairWithPeer(ctx context.Context, client *http.Client, baseURL, code, localID, localName string) (config.PeerConfig, error) {
-	base, err := ValidatePeerBaseURL(baseURL)
+// PairWithPeer exchanges a pairing code for the peer's bearer token. The secret
+// part is sent only to the certificate that the rest of the code belongs to.
+func PairWithPeer(ctx context.Context, client *http.Client, identity *Identity, baseURL, code, localID, localName string) (config.PeerConfig, error) {
+	baseURL, err := NormalizePeerAddress(baseURL)
 	if err != nil {
 		return config.PeerConfig{}, err
 	}
-	payload, err := json.Marshal(map[string]string{"code": code, "peerId": localID, "peerName": localName})
-	if err != nil {
-		return config.PeerConfig{}, errors.New("encode pairing request")
+	secret, check, ok := splitPairingCode(code)
+	if !ok {
+		return config.PeerConfig{}, ErrCodeMismatch
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base.String()+"/api/v1/peer/pair", bytes.NewReader(payload))
+	var seen string
+	secure, err := secureClient(client, identity, func(certHash string) error {
+		if subtle.ConstantTimeCompare([]byte(PairingCheck(secret, certHash)), []byte(check)) != 1 {
+			return ErrCodeMismatch
+		}
+		seen = certHash
+		return nil
+	})
 	if err != nil {
-		return config.PeerConfig{}, errors.New("invalid pairing request")
+		return config.PeerConfig{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	endpoint, err := secureURL(baseURL, "/api/v1/peer/pair")
+	if err != nil {
+		return config.PeerConfig{}, err
+	}
 	var response struct {
 		NodeID   string `json:"nodeId"`
 		NodeName string `json:"nodeName"`
 		Token    string `json:"token"`
 	}
-	if err := requestJSON(client, req, maxPairBody, &response); err != nil {
+	payload := map[string]string{"code": secret, "peerId": localID, "peerName": localName}
+	if err := postJSON(ctx, secure, endpoint, payload, maxPairBody, &response); err != nil {
 		return config.PeerConfig{}, err
 	}
-	token, err := hex.DecodeString(response.Token)
-	if err != nil || len(token) != 32 || strings.TrimSpace(response.NodeID) == "" ||
+	if _, ok := DecodeToken(response.Token); !ok || strings.TrimSpace(response.NodeID) == "" ||
 		response.NodeID == localID || strings.TrimSpace(response.NodeName) == "" {
 		return config.PeerConfig{}, errors.New("invalid pairing response")
 	}
-	return config.PeerConfig{ID: response.NodeID, Name: response.NodeName, BaseURL: base.String(), Token: response.Token}, nil
+	return config.PeerConfig{ID: response.NodeID, Name: response.NodeName, BaseURL: baseURL, Token: response.Token, CertHash: seen}, nil
 }
 
-// FetchPeerLibrary retrieves a snapshot from a paired Relay.
-func FetchPeerLibrary(ctx context.Context, client *http.Client, peer config.PeerConfig, dest any) error {
+// FetchPeerLibrary retrieves a snapshot from a paired Relay. The token is sent
+// only to the remembered certificate.
+func FetchPeerLibrary(ctx context.Context, client *http.Client, identity *Identity, peer config.PeerConfig, dest any) error {
+	if peer.CertHash == "" {
+		return errors.New("peer certificate is not verified")
+	}
 	ctx, cancel := context.WithTimeout(ctx, libraryTimeout)
 	defer cancel()
-	base, err := ValidatePeerBaseURL(peer.BaseURL)
+	secure, err := secureClient(client, identity, func(certHash string) error {
+		if certHash != peer.CertHash {
+			return ErrCertificateChanged
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String()+"/api/v1/peer/library", nil)
+	endpoint, err := secureURL(peer.BaseURL, "/api/v1/peer/library")
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return errors.New("invalid peer library request")
 	}
 	req.Header.Set("Authorization", "Bearer "+peer.Token)
-	return requestJSON(client, req, maxLibraryBody, dest)
+	return requestJSON(secure, req, maxLibraryBody, dest)
 }
 
 func requestJSON(client *http.Client, req *http.Request, limit int64, dest any) error {
 	resp, err := client.Do(req)
 	if err != nil {
+		for _, known := range []error{ErrCertificateChanged, ErrCodeMismatch} {
+			if errors.Is(err, known) {
+				return known
+			}
+		}
+		if errors.Is(err, http.ErrSchemeMismatch) {
+			return ErrPeerOutdated
+		}
 		return errors.New("peer request failed")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return ErrPeerRefused
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("peer returned HTTP %d", resp.StatusCode)
 	}

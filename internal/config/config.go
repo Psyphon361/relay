@@ -37,6 +37,8 @@ type PeerConfig struct {
 	Name    string `json:"name"`
 	BaseURL string `json:"baseUrl"`
 	Token   string `json:"token"`
+	// CertHash is the peer's certificate, remembered once it is verified.
+	CertHash string `json:"certHash,omitempty"`
 }
 
 type RootConfig struct {

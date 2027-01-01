@@ -23,6 +23,8 @@ export interface InfoResponse {
   uploadParallel?: number;
   roots: RootInfo[];
   isLocalHost?: boolean;
+  /** Set when Settings is on another port, which only this computer can reach. */
+  settingsPort?: number;
 }
 
 export interface SubtitleTrack {
@@ -121,6 +123,7 @@ export interface PeerSummary extends DiscoveredPeer {
   online: boolean;
   seesTheirFiles: boolean;
   canSeeYourFiles: boolean;
+  problem?: 'outdated' | 'pair_again';
 }
 
 export interface AdminConfig {

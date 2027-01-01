@@ -27,15 +27,20 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	uploadEnabled := s.uploadEnabled()
+	advertised := s.infoSnapshot()
 	info := map[string]any{
 		"apiVersion": "v1", "nodeId": cfg.NodeID, "nodeName": cfg.NodeName,
-		"hostname": cfg.Hostname, "port": cfg.Port, "urls": s.info.URLs, "mdnsUrl": s.info.MDNSURL,
+		"hostname": cfg.Hostname, "port": cfg.Port, "urls": advertised.URLs, "mdnsUrl": advertised.MDNSURL,
 		"authRequired": cfg.PIN != "", "authenticated": s.authenticated(r), "readOnly": cfg.ReadOnly,
 		"uploadEnabled": uploadEnabled, "roots": roots, "isLocalHost": isLoopbackRequest(r),
 	}
 	if uploadEnabled {
 		info["uploadRootId"] = cfg.UploadRootID
 		info["uploadParallel"] = cfg.UploadParallel
+	}
+	// Tells the host's own browser where to find Settings.
+	if onSharedPort(r) && isLoopbackRequest(r) {
+		info["settingsPort"] = s.SettingsPort
 	}
 	writeJSON(w, http.StatusOK, info)
 }

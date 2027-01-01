@@ -145,6 +145,10 @@ export function pairPeer(baseUrl: string, code: string): Promise<AdminPeersRespo
   return adminRequest('peers/pair', 'POST', { baseUrl, code });
 }
 
+export function changePeerAddress(id: string, baseUrl: string): Promise<AdminPeersResponse> {
+  return adminRequest('peers/address', 'POST', { id, baseUrl });
+}
+
 export function unpairPeer(id: string): Promise<AdminPeersResponse> {
   return adminRequest(`peers/${encodeURIComponent(id)}`, 'DELETE');
 }

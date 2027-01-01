@@ -18,6 +18,7 @@ import (
 type lanInterface struct {
 	iface net.Interface
 	ips   []netip.Addr
+	nets  []netip.Prefix // the subnets that are directly reachable
 }
 
 func isLANInterface(iface net.Interface) bool {
@@ -46,6 +47,7 @@ func collectLANInterfaces(ifaces []net.Interface, addrs func(net.Interface) ([]n
 			continue
 		}
 		var ips []netip.Addr
+		var nets []netip.Prefix
 		for _, address := range addresses {
 			var ip net.IP
 			switch address := address.(type) {
@@ -59,9 +61,12 @@ func collectLANInterfaces(ifaces []net.Interface, addrs func(net.Interface) ([]n
 			}
 			addr, _ := netip.AddrFromSlice(ip.To4())
 			ips = append(ips, addr)
+			if subnet, err := netip.ParsePrefix(address.String()); err == nil {
+				nets = append(nets, subnet)
+			}
 		}
 		if len(ips) != 0 {
-			found = append(found, lanInterface{iface: iface, ips: ips})
+			found = append(found, lanInterface{iface: iface, ips: ips, nets: nets})
 		}
 	}
 	if len(found) == 0 && len(addressErrors) != 0 {
@@ -147,8 +152,17 @@ func StartMDNS(instanceName, hostLabel, nodeID string, port int) (shutdown func(
 	if err != nil {
 		return nil, err
 	}
+	return startMDNS(ifaces, instanceName, hostLabel, nodeID, port)
+}
+
+func startMDNS(ifaces []lanInterface, instanceName, hostLabel, nodeID string, port int) (shutdown func(), err error) {
 	var servers []*mdns.Server
 	var startErrors []error
+	stop := func() {
+		for _, server := range servers {
+			_ = server.Shutdown()
+		}
+	}
 	for _, iface := range ifaces {
 		if iface.iface.Flags&net.FlagMulticast == 0 {
 			continue
@@ -159,6 +173,7 @@ func StartMDNS(instanceName, hostLabel, nodeID string, port int) (shutdown func(
 		}
 		service, err := newRelayService(instanceName, hostLabel, nodeID, port, ips)
 		if err != nil {
+			stop()
 			return nil, err
 		}
 		server, err := mdns.NewServer(&mdns.Config{Zone: service, Iface: &iface.iface})
@@ -174,14 +189,7 @@ func StartMDNS(instanceName, hostLabel, nodeID string, port int) (shutdown func(
 		}
 		return nil, errors.New("no multicast-capable LAN interfaces for mDNS")
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			for _, server := range servers {
-				_ = server.Shutdown()
-			}
-		})
-	}, nil
+	return sync.OnceFunc(stop), nil
 }
 
 // RenderASCIIQR renders a compact terminal QR code for a share URL.

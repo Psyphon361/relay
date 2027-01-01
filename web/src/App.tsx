@@ -39,6 +39,13 @@ interface ToastState {
   message: string;
 }
 
+type SettingsTab = 'folders' | 'general' | 'devices';
+
+// Settings lives on its own port, which serves no library. The hash carries the
+// section across.
+const settingsHash = /^#settings-(folders|general|devices)$/;
+const isSettingsPage = (info: InfoResponse | null) => info?.isLocalHost === true && !info.settingsPort;
+
 export default function App() {
   const [info, setInfo] = useState<InfoResponse | null>(null);
   const [library, setLibrary] = useState<LibraryResponse | null>(null);
@@ -57,7 +64,6 @@ export default function App() {
   const [pendingPhotoId, setPendingPhotoId] = useState<string | null>(null);
   const [showShare, setShowShare] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'folders' | 'general' | 'devices' | null>(null);
 
   const [progressMap, setProgressMap] = useState<Record<string, PlaybackProgress>>(() =>
     getAllProgress(),
@@ -86,7 +92,6 @@ export default function App() {
     setPendingPhotoId(null);
     setShowSearch(false);
     setShowShare(false);
-    setSettingsTab(null);
     // A 401 means a PIN is now required, even if the last info response said otherwise.
     setInfo((prev) => (prev ? { ...prev, authRequired: true, authenticated: false } : prev));
   }, []);
@@ -153,6 +158,7 @@ export default function App() {
     const infoData = await fetchInfo();
     setInfo(infoData);
     document.title = infoData.nodeName ? `Relay · ${infoData.nodeName}` : 'Relay';
+    if (isSettingsPage(infoData)) return;
     if (!infoData.authRequired || infoData.authenticated) {
       // Not awaited: an offline peer makes this slow, and it handles its own errors.
       void loadLibraryData();
@@ -160,6 +166,16 @@ export default function App() {
       clearSession();
     }
   }, [clearSession, loadLibraryData]);
+
+  // The host's addresses change with its network, so look again before showing them.
+  useEffect(() => {
+    if (!showShare) return;
+    let current = true;
+    fetchInfo()
+      .then((infoData) => { if (current) setInfo(infoData); })
+      .catch(() => { /* Keep showing the last known addresses. */ });
+    return () => { current = false; };
+  }, [showShare]);
 
   const bootstrap = useCallback(async () => {
     setLoading(true);
@@ -189,7 +205,7 @@ export default function App() {
   // Global keyboard shortcuts: ⌘K / Ctrl+K and /
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!library || settingsTab || playingItem || showShare) return;
+      if (!library || playingItem || showShare) return;
       if (!showSearch && document.querySelector('[aria-modal="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -212,7 +228,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [library, showSearch, playingItem, showShare, settingsTab]);
+  }, [library, showSearch, playingItem, showShare]);
 
   const handleRefresh = useCallback(async () => {
     if (isRefreshing) return;
@@ -278,8 +294,8 @@ export default function App() {
 
   const handleUnlocked = useCallback(async () => {
     setInfo((prev) => (prev ? { ...prev, authenticated: true } : prev));
-    await loadLibraryData();
-  }, [loadLibraryData]);
+    if (!isSettingsPage(info)) await loadLibraryData();
+  }, [info, loadLibraryData]);
 
   const handleLogout = useCallback(async () => {
     await logout();
@@ -311,7 +327,18 @@ export default function App() {
   const nodes: NodeSummary[] = library?.nodes ?? [];
   const multiNode = nodes.length > 1;
   const showNodeName = !deviceFilter && nodes.filter((node) => node.online).length > 1;
-  const addFolders = info?.isLocalHost === true ? () => setSettingsTab('folders') : undefined;
+  const openSettings = (tab: SettingsTab) => {
+    if (info?.settingsPort) window.location.assign(`http://${window.location.hostname}:${info.settingsPort}/#settings-${tab}`);
+  };
+  // Go back to the library's own address, where watch progress is stored.
+  const closeSettings = (serverStopped: boolean) => {
+    if (info && !serverStopped) window.location.assign(`http://${window.location.hostname}:${info.port}/`);
+    else {
+      setInfo(null);
+      setLoadError('Relay was stopped. Start it again to continue.');
+    }
+  };
+  const addFolders = info?.isLocalHost === true ? () => openSettings('folders') : undefined;
   const filteredLibrary = useMemo(() => {
     if (!library) return null;
     const matchesDevice = (entry: { nodeId?: string }) =>
@@ -393,6 +420,19 @@ export default function App() {
     return <PinScreen nodeName={info.nodeName} onUnlocked={() => void handleUnlocked()} />;
   }
 
+  if (isSettingsPage(info)) {
+    return (
+      <div className="relay-canvas min-h-screen">
+        <SettingsModal
+          info={info}
+          initialTab={settingsHash.exec(window.location.hash)?.[1] as SettingsTab | undefined}
+          onClose={closeSettings}
+          onChanged={reloadInfo}
+        />
+      </div>
+    );
+  }
+
   const counts = {
     movies: filteredLibrary?.movies.length ?? 0,
     shows: filteredLibrary?.shows.length ?? 0,
@@ -413,7 +453,7 @@ export default function App() {
         onRefresh={() => void handleRefresh()}
         isRefreshing={isRefreshing}
         onOpenShare={() => setShowShare(true)}
-        onOpenSettings={() => setSettingsTab('general')}
+        onOpenSettings={() => openSettings('general')}
         onLogout={info.authRequired ? () => void handleLogout() : undefined}
         counts={counts}
       />
@@ -424,7 +464,7 @@ export default function App() {
             <h1 className="text-base font-semibold text-zinc-100">
               Welcome to Relay — Add your media folders to start sharing
             </h1>
-            <button type="button" onClick={() => setSettingsTab('folders')} className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200">
+            <button type="button" onClick={() => openSettings('folders')} className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200">
               <FolderPlus className="h-4 w-4" /> Add media folders
             </button>
           </section>
@@ -572,15 +612,6 @@ export default function App() {
           onOpenShow={handleOpenShowFromSearch}
           onOpenPhoto={handleOpenPhotoFromSearch}
           onDownload={handleDownload}
-        />
-      )}
-
-      {settingsTab && info.isLocalHost === true && (
-        <SettingsModal
-          info={info}
-          initialTab={settingsTab}
-          onClose={() => setSettingsTab(null)}
-          onChanged={reloadInfo}
         />
       )}
 
