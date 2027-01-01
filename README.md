@@ -8,7 +8,7 @@ An ultra-slim, single-binary media server for your home Wi-Fi. Stream movies and
 
 The library shown here is made-up demo content.
 
-*Library: browse shared movies and folders.*
+*Library: browse shared movies as a grid, a list or folders.*
 
 <p>
   <img src="docs/screenshots/shows.jpg" alt="TV shows view" width="48%">
@@ -16,6 +16,13 @@ The library shown here is made-up demo content.
 </p>
 
 *Shows (left) and Settings (right).*
+
+<p>
+  <img src="docs/screenshots/folders.jpg" alt="Photos in the Folders layout" width="48%">
+  <img src="docs/screenshots/drop.jpg" alt="Drop view with uploads in progress" width="48%">
+</p>
+
+*Photos arranged by folder (left) and uploads in Drop (right).*
 
 <img src="docs/screenshots/phone.jpg" alt="Relay on a phone" width="300">
 
@@ -64,23 +71,23 @@ Open Settings from the web interface on the host's own browser (`http://localhos
 
 ## Library and Drop
 
-Relay rescans the shared folders when the library is loaded, so files added or deleted on disk appear without a restart. The Refresh button forces a scan at any time.
+Relay rescans the shared folders when the library is loaded, so files added or deleted on disk appear without a restart. An open page checks for changes every 30 seconds. The Refresh button forces a scan at any time.
 
 Choose a layout at the top of each page. It is remembered for that page on that device.
 
 - **Grid** shows large pictures.
-- **List** shows one row per file with its folder, size and date, and can be sorted by any of them.
-- **Folders**, on Movies and Photos, shows the folders the files are stored in. Subfolders come first, followed by the first two rows of the folder's own files.
+- **List** shows one row per file with its name, folder, size and date. On Shows, it has one row per show with its folder and number of episodes. Sort it by any column.
+- **Folders**, on Movies and Photos, shows the folders the files are stored in. Subfolders come first, followed by the first two rows of the folder's own files. **Expand all** and **Collapse all** open and close every folder.
 
 Partial downloads (`.part`, `.crdownload`, `.partial`, `.download`, `.tmp` and similar), `.nfo` files, `Thumbs.db` and `desktop.ini` are hidden from the library.
 
 Drop uploads go to the upload folder. Missing subfolders in the upload path are created. You can add files while others upload, and leave the Drop view meanwhile.
 
-- Files up to 50 MB go first, several at a time. Larger files follow one at a time. Each file is saved as soon as it arrives.
+- Files up to 50 MB go first, several at a time. Larger files follow one at a time. Each file is saved as soon as it arrives. A file can be up to 20 GB.
 - Files are grouped by subfolder. Each group has its own progress and can be cancelled on its own. Open a group to see and filter its files.
 - Every file shows its own progress and can be cancelled, retried or removed from the list. Files that have been saved can be hidden from the list, which keeps them on the host.
 - If the connection is lost, uploads continue when it is back. A file that was interrupted starts again from the beginning.
-- After you reload or reopen the page in the same browser, unfinished files up to 50 MB start again by themselves. The browser keeps a temporary copy of them until they are saved. Pick larger files again to continue; files the host already has are skipped.
+- After you reload or reopen the page in the same browser, unfinished files up to 50 MB start again by themselves. The browser keeps a temporary copy of them until they are saved. Pick larger files again to continue; files the host already has are skipped. Choose **Upload anyway** to send one again.
 - Phones stop uploads when the screen is locked or you switch apps. They start again when you return to the page.
 
 Relay recognizes a file it already has by its name, size, date and subfolder. If your phone changes these when you pick a photo again, the photo is uploaded again.
