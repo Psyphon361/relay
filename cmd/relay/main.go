@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -307,14 +308,9 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 	app.SettingsPort = settingsListener.Addr().(*net.TCPAddr).Port
 	httpServer := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	settingsServer := &http.Server{Handler: app.SettingsHandler(), ReadHeaderTimeout: 10 * time.Second}
-	defer settingsServer.Close()
 	localURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	browserURL := "http://localhost:" + strconv.Itoa(cfg.Port)
 	printBanner(output, cfg, browserURL, "http://localhost:"+strconv.Itoa(app.SettingsPort), urls, mdnsURL)
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- httpServer.Serve(split) }()
-	settingsDone := make(chan error, 1)
-	go func() { settingsDone <- settingsServer.Serve(settingsListener) }()
 	if ready != nil {
 		ready(localURL)
 	} else if !opts.noOpen && requestedPort != 0 {
@@ -332,25 +328,41 @@ func run(ctx context.Context, opts options, output io.Writer, ready func(string)
 		stop()
 		<-watchDone
 	}()
-	select {
-	case err := <-serveDone:
-		return err
-	case err := <-settingsDone:
-		return err
-	case <-ctx.Done():
+	return serveAll(ctx, 10*time.Second, map[*http.Server]net.Listener{httpServer: split, settingsServer: settingsListener})
+}
+
+// serveAll runs the servers until ctx is canceled or one of them stops, then
+// shuts them all down at the same time. Requests that are still active after
+// the timeout are cut off.
+func serveAll(ctx context.Context, timeout time.Duration, servers map[*http.Server]net.Listener) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	errs := make(chan error, 2*len(servers))
+	var wait sync.WaitGroup
+	for server, listener := range servers {
+		wait.Go(func() {
+			defer stop()
+			if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+				errs <- err
+			}
+		})
+		wait.Go(func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				errs <- err
+				_ = server.Close()
+			}
+		})
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = settingsServer.Shutdown(shutdownCtx)
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		_ = httpServer.Close()
-		<-serveDone
-		return err
+	wait.Wait()
+	close(errs)
+	var failures []error
+	for err := range errs {
+		failures = append(failures, err)
 	}
-	if err := <-serveDone; !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func shareURLs(cfg *config.Config, status network.Status) (urls []string, mdnsURL string) {

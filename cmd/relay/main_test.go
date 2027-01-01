@@ -269,3 +269,81 @@ func testRunHTTP(t *testing.T, withRoot bool) {
 		t.Fatalf("ephemeral port was persisted: %+v, %v", persisted, err)
 	}
 }
+
+// serveTest runs two servers, each with one active request. Its handler gets
+// the index of the server.
+func serveTest(t *testing.T, timeout time.Duration, handler func(int, *http.Request)) (servers []*http.Server, listeners []net.Listener, cancel func(), requests, done chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	requests, done = make(chan error, 2), make(chan error, 1)
+	active := make(chan struct{}, 2)
+	both := make(map[*http.Server]net.Listener)
+	for i := range 2 {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active <- struct{}{}
+			handler(i, r)
+		})}
+		servers, listeners = append(servers, server), append(listeners, listener)
+		both[server] = listener
+	}
+	go func() { done <- serveAll(ctx, timeout, both) }()
+	for _, listener := range listeners {
+		go func() {
+			client := &http.Client{Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			resp, err := client.Get("http://" + listener.Addr().String())
+			if err == nil {
+				resp.Body.Close()
+			}
+			requests <- err
+		}()
+	}
+	for range 2 {
+		<-active
+	}
+	return servers, listeners, cancel, requests, done
+}
+
+func TestServeAllFinishesActiveRequests(t *testing.T) {
+	for _, failing := range []int{-1, 0, 1} {
+		// Each request ends only once the other server is shutting down too.
+		stopping := []chan struct{}{make(chan struct{}), make(chan struct{})}
+		servers, listeners, cancel, requests, done := serveTest(t, 30*time.Second, func(i int, _ *http.Request) { <-stopping[1-i] })
+		for i, server := range servers {
+			server.RegisterOnShutdown(func() { close(stopping[i]) })
+		}
+		if failing < 0 {
+			cancel()
+		} else {
+			listeners[failing].Close()
+		}
+		for range 2 {
+			if err := <-requests; err != nil {
+				t.Errorf("server %d failed, active request: %v", failing, err)
+			}
+		}
+		if err := <-done; (err != nil) != (failing >= 0) {
+			t.Errorf("server %d failed: %v", failing, err)
+		}
+		cancel()
+	}
+}
+
+func TestServeAllCutsOffStuckRequests(t *testing.T) {
+	_, _, cancel, requests, done := serveTest(t, 100*time.Millisecond, func(_ int, r *http.Request) { <-r.Context().Done() })
+	cancel()
+	for range 2 {
+		if err := <-requests; err == nil {
+			t.Error("stuck request finished")
+		}
+	}
+	err := <-done
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || strings.Count(err.Error(), context.DeadlineExceeded.Error()) != 2 || len(joined.Unwrap()) != 2 {
+		t.Fatalf("both timeouts should be reported: %v", err)
+	}
+}
